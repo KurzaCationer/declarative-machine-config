@@ -36,6 +36,62 @@ jobs:
           "$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke init --yes
           "$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" validate --strict
           "$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke status --format json
+          # Milestone 2 smoke: dirs, git repo (clone + dirty guard + preserve on prune), task, hook.
+          mkdir -p "$TMP/origin"
+          git init --bare "$TMP/origin/demo.git"
+          git clone "$TMP/origin/demo.git" "$TMP/seed"
+          git -C "$TMP/seed" config user.email "ci@example.com"
+          git -C "$TMP/seed" config user.name "CI"
+          echo "hello" > "$TMP/seed/README.md"
+          git -C "$TMP/seed" add README.md
+          git -C "$TMP/seed" commit -m "init"
+          git -C "$TMP/seed" push origin HEAD:main
+          git -C "$TMP/origin/demo.git" symbolic-ref HEAD refs/heads/main
+          cat > "$TMP/repo/machines/arch-smoke.toml" <<EOF
+          id = "arch-smoke"
+          os = "linux"
+          distro = "arch"
+          arch = "x86_64"
+          profiles = ["base"]
+          [[directories]]
+          path = "$TMP/new-dir"
+          [[git_repos]]
+          url = "$TMP/origin/demo.git"
+          target = "$TMP/checkout"
+          update = "ff-only"
+          [[tasks]]
+          name = "smoke-task"
+          check = "test -f $TMP/task.ok"
+          apply = "touch $TMP/task.ok"
+          remove = "rm -f $TMP/task.ok"
+          [[hooks]]
+          name = "smoke-hook"
+          watch = ["directory:*", "task:smoke-task"]
+          command = "echo fired >> $TMP/hook.log"
+          EOF
+          "$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" validate --strict
+          "$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke sync --no-pull --yes
+          test -d "$TMP/new-dir"
+          test -d "$TMP/checkout/.git"
+          test -f "$TMP/task.ok"
+          test "$(wc -l < "$TMP/hook.log")" -eq 1
+          # Dirty checkout must never be reset or overwritten.
+          echo "dirty" >> "$TMP/checkout/README.md"
+          "$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke sync --no-pull --yes
+          grep -q "dirty" "$TMP/checkout/README.md"
+          # Prune removes empty dir and runs task remove, preserves git checkout!
+          cat > "$TMP/repo/machines/arch-smoke.toml" <<EOF
+          id = "arch-smoke"
+          os = "linux"
+          distro = "arch"
+          arch = "x86_64"
+          profiles = ["base"]
+          EOF
+          "$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke sync --no-pull --yes
+          test ! -d "$TMP/new-dir"
+          test ! -f "$TMP/task.ok"
+          test -d "$TMP/checkout/.git"
+          "$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke doctor
 
   windows:
     name: Windows 11 (tests + smoke)
@@ -66,6 +122,83 @@ jobs:
             $json = & $dmc --repo-dir (Join-Path $tmp 'repo') --state-dir (Join-Path $tmp 'state') --machine win-smoke status --format json
             $parsed = $json | ConvertFrom-Json
             if (-not $parsed.state) { throw "Missing state in SyncStatus JSON" }
+            # Milestone 2 smoke: dirs, git repo (clone + preserve on prune), HKCU registry, user env, task, hook.
+            $regKey = "HKCU\Software\dmc-ci-smoke-$([guid]::NewGuid())"
+            $envName = "DMC_CI_SMOKE_$([guid]::NewGuid().ToString('N').Substring(0,8))"
+            $origin = Join-Path $tmp 'origin.git'
+            $seed = Join-Path $tmp 'seed'
+            $checkout = Join-Path $tmp 'checkout'
+            $newDir = Join-Path $tmp 'new-dir'
+            $hookLog = Join-Path $tmp 'hook.log'
+            git init --bare $origin
+            git clone $origin $seed
+            git -C $seed config user.email "ci@example.com"
+            git -C $seed config user.name "CI"
+            Set-Content -Path (Join-Path $seed 'README.md') -Value 'hello'
+            git -C $seed add README.md
+            git -C $seed commit -m "init"
+            git -C $seed push origin HEAD:main
+            git -C $origin symbolic-ref HEAD refs/heads/main
+            $manifest = @"
+          id = "win-smoke"
+          os = "windows"
+          distro = "windows11"
+          arch = "x86_64"
+          profiles = ["base"]
+          [[directories]]
+          path = "$($newDir.Replace('\', '/'))"
+          [[git_repos]]
+          url = "$($origin.Replace('\', '/'))"
+          target = "$($checkout.Replace('\', '/'))"
+          update = "ff-only"
+          [os_settings]
+          [[os_settings.registry]]
+          key = "$($regKey.Replace('\', '\\'))"
+          name = "SmokeVal"
+          value_type = "string"
+          value = "ok"
+          [[os_settings.env]]
+          name = "$envName"
+          value = "yes"
+          scope = "user"
+          [[hooks]]
+          name = "win-hook"
+          watch = ["directory:*", "os-registry:*"]
+          command = "echo fired>>\"$($hookLog.Replace('\', '\\'))\""
+          "@
+            $manifestPath = Join-Path $tmp 'repo\machines\win-smoke.toml'
+            Set-Content -Path $manifestPath -Value $manifest
+            try {
+              & $dmc --repo-dir (Join-Path $tmp 'repo') --state-dir (Join-Path $tmp 'state') validate --strict
+              & $dmc --repo-dir (Join-Path $tmp 'repo') --state-dir (Join-Path $tmp 'state') --machine win-smoke sync --no-pull --yes
+              if (-not (Test-Path $newDir)) { throw "Expected managed directory to be created" }
+              if (-not (Test-Path (Join-Path $checkout '.git'))) { throw "Expected git repo clone" }
+              if (@(Get-Content $hookLog).Count -ne 1) { throw "Expected hook to fire exactly once" }
+              reg query $regKey /v SmokeVal | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "Expected HKCU registry value to exist" }
+              reg query HKCU\Environment /v $envName | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "Expected user env var to exist" }
+              # Prune removes tool-created dir, HKCU value, user env, and preserves git checkout!
+              Set-Content -Path $manifestPath -Value "id = `"win-smoke`"`nos = `"windows`"`nprofiles = [`"base`"]`n"
+              & $dmc --repo-dir (Join-Path $tmp 'repo') --state-dir (Join-Path $tmp 'state') --machine win-smoke sync --no-pull --yes
+              if (Test-Path $newDir) { throw "Expected empty orphan directory to be pruned" }
+              if (-not (Test-Path (Join-Path $checkout '.git'))) { throw "Expected git checkout to be preserved" }
+              $prevEap = $ErrorActionPreference
+              $ErrorActionPreference = 'Continue'
+              reg query $regKey /v SmokeVal 2>$null | Out-Null
+              $regExit = $LASTEXITCODE
+              reg query HKCU\Environment /v $envName 2>$null | Out-Null
+              $envExit = $LASTEXITCODE
+              $ErrorActionPreference = $prevEap
+              if ($regExit -eq 0) { throw "Expected tool-created registry value to be pruned" }
+              if ($envExit -eq 0) { throw "Expected tool-created env var to be pruned" }
+              & $dmc --repo-dir (Join-Path $tmp 'repo') --state-dir (Join-Path $tmp 'state') --machine win-smoke doctor | Out-Null
+            } finally {
+              $ErrorActionPreference = 'Continue'
+              reg delete $regKey /f 2>$null | Out-Null
+              reg delete HKCU\Environment /v $envName /f 2>$null | Out-Null
+              $global:LASTEXITCODE = 0
+            }
           } finally {
             Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
           }

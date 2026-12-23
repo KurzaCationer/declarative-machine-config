@@ -13,23 +13,36 @@ pub fn run_capture(
     target: &str,
     profile_override: Option<&str>,
 ) -> Result<String> {
-    // 1. Package capture (`pacman:htop`, `winget:Git.Git`, `scoop:ripgrep`, `choco:7zip`, `aur:paru-bin`).
+    // 1. Package & toolchain capture (`pacman:htop`, `winget:Git.Git`, `mise:node@22`, `uv:ruff`, `vscode:ext`, etc.).
     if let Some((provider, pkg_id)) = target.split_once(':')
         && matches!(
             provider,
-            "pacman" | "aur" | "winget" | "scoop" | "choco" | "scoop-bucket"
+            "pacman"
+                | "aur"
+                | "winget"
+                | "scoop"
+                | "choco"
+                | "scoop-bucket"
+                | "mise"
+                | "cargo"
+                | "uv"
+                | "npm"
+                | "pnpm"
+                | "vscode"
+                | "vscodium"
+                | "cursor"
         )
     {
         if pkg_id.trim().is_empty() {
-            bail!("package ID cannot be empty in '{target}'");
+            bail!("package/tool ID cannot be empty in '{target}'");
         }
         let manifest_path = target_manifest_path(resolved, profile_override)?;
-        let field = if provider == "scoop-bucket" {
-            "scoop_buckets"
-        } else {
-            provider
+        let (section, field) = match provider {
+            "scoop-bucket" => ("packages", "scoop_buckets"),
+            "pacman" | "aur" | "winget" | "scoop" | "choco" => ("packages", provider),
+            _ => ("toolchains", provider),
         };
-        append_package_to_manifest(&manifest_path, field, pkg_id.trim())?;
+        append_item_to_section(&manifest_path, section, field, pkg_id.trim())?;
         return Ok(format!(
             "captured {provider}:{pkg_id} into {} (commit/push when ready)",
             manifest_path.display()
@@ -125,36 +138,41 @@ fn target_manifest_path(
     Ok(path)
 }
 
-fn append_package_to_manifest(manifest_path: &Path, field: &str, pkg_id: &str) -> Result<()> {
+fn append_item_to_section(
+    manifest_path: &Path,
+    section: &str,
+    field: &str,
+    item_id: &str,
+) -> Result<()> {
     let raw = std::fs::read_to_string(manifest_path)
         .with_context(|| format!("failed to read {}", manifest_path.display()))?;
     let mut doc: DocumentMut = raw
         .parse()
         .with_context(|| format!("failed to parse {}", manifest_path.display()))?;
 
-    if !doc.contains_key("packages") {
-        doc["packages"] = Item::Table(Table::new());
+    if !doc.contains_key(section) {
+        doc[section] = Item::Table(Table::new());
     }
-    let packages = doc["packages"]
+    let table = doc[section]
         .as_table_mut()
-        .context("[packages] must be a TOML table")?;
-    if !packages.contains_key(field) {
-        packages[field] = Item::Value(toml_edit::Value::Array(Array::new()));
+        .with_context(|| format!("[{section}] must be a TOML table"))?;
+    if !table.contains_key(field) {
+        table[field] = Item::Value(toml_edit::Value::Array(Array::new()));
     }
-    let arr = packages[field]
+    let arr = table[field]
         .as_array_mut()
-        .with_context(|| format!("[packages].{field} must be an array"))?;
+        .with_context(|| format!("[{section}].{field} must be an array"))?;
 
     let already = arr.iter().any(|item| {
-        item.as_str() == Some(pkg_id)
+        item.as_str() == Some(item_id)
             || item
                 .as_inline_table()
                 .and_then(|t| t.get("id"))
                 .and_then(|v| v.as_str())
-                == Some(pkg_id)
+                == Some(item_id)
     });
     if !already {
-        arr.push(pkg_id);
+        arr.push(item_id);
         std::fs::write(manifest_path, doc.to_string())
             .with_context(|| format!("failed to write {}", manifest_path.display()))?;
     }
