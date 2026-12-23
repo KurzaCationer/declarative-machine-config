@@ -17,6 +17,7 @@ anyhow = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
 diffy = "0.4"
 hex = "0.4"
+libc = "0.2"
 minijinja = { version = "2.9", features = ["loader", "builtins"] }
 schemars = { version = "0.8", features = ["chrono"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -28,3 +29,15 @@ thiserror = "2.0"
 toml = "0.8"
 uuid = { version = "1.16", features = ["v4", "serde"] }
 which = "7.0"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
