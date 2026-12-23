@@ -683,6 +683,18 @@ fn collect_packages(
     for entry in &cfg.choco {
         insert_package(packages, PackageProviderKind::Choco, entry, origin);
     }
+    for entry in &cfg.apt {
+        insert_package(packages, PackageProviderKind::Apt, entry, origin);
+    }
+    for entry in &cfg.dnf {
+        insert_package(packages, PackageProviderKind::Dnf, entry, origin);
+    }
+    for entry in &cfg.flatpak {
+        insert_package(packages, PackageProviderKind::Flatpak, entry, origin);
+    }
+    for entry in &cfg.brew {
+        insert_package(packages, PackageProviderKind::Brew, entry, origin);
+    }
 }
 
 fn insert_bucket(

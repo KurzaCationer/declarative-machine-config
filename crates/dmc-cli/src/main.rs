@@ -877,13 +877,17 @@ fn cmd_upgrade(
     };
 
     let mut session: Option<Box<dyn dmc_core::ElevationSession>> = None;
-    let elevated_providers = ["pacman", "choco"];
+    let elevated_providers = ["pacman", "choco", "apt", "dnf"];
     let order = [
         "pacman",
         "aur",
+        "apt",
+        "dnf",
+        "flatpak",
         "winget",
         "scoop",
         "choco",
+        "brew",
         "mise",
         "rustup-toolchain",
         "uv",
@@ -902,6 +906,7 @@ fn cmd_upgrade(
         };
         let bin = match pname {
             "aur" => resolved.aur_helper.as_str(),
+            "apt" => "apt-get",
             "rustup-toolchain" => "rustup",
             other => other,
         };

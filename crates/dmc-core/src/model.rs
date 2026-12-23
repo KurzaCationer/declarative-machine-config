@@ -55,7 +55,7 @@ pub enum Provenance {
     PreExisting,
 }
 
-/// Tier-1 package providers implemented in Milestone 1.
+/// System package providers (Tier-1: Milestone 1; Tier-2 best-effort: Milestone 3).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
@@ -66,6 +66,10 @@ pub enum PackageProviderKind {
     Winget,
     Scoop,
     Choco,
+    Apt,
+    Dnf,
+    Flatpak,
+    Brew,
 }
 
 impl PackageProviderKind {
@@ -76,6 +80,10 @@ impl PackageProviderKind {
             Self::Winget => "winget",
             Self::Scoop => "scoop",
             Self::Choco => "choco",
+            Self::Apt => "apt",
+            Self::Dnf => "dnf",
+            Self::Flatpak => "flatpak",
+            Self::Brew => "brew",
         }
     }
 
@@ -85,9 +93,13 @@ impl PackageProviderKind {
             // pacman must install before AUR so repo deps and AUR helper are available.
             Self::Pacman => 10,
             Self::Aur => 20,
+            Self::Apt => 22,
+            Self::Dnf => 24,
+            Self::Flatpak => 26,
             Self::Winget => 30,
             Self::Choco => 40,
             Self::Scoop => 50,
+            Self::Brew => 60,
         }
     }
 }

@@ -22,6 +22,10 @@ pub fn run_capture(
                 | "winget"
                 | "scoop"
                 | "choco"
+                | "apt"
+                | "dnf"
+                | "flatpak"
+                | "brew"
                 | "scoop-bucket"
                 | "mise"
                 | "cargo"
@@ -39,7 +43,8 @@ pub fn run_capture(
         let manifest_path = target_manifest_path(resolved, profile_override)?;
         let (section, field) = match provider {
             "scoop-bucket" => ("packages", "scoop_buckets"),
-            "pacman" | "aur" | "winget" | "scoop" | "choco" => ("packages", provider),
+            "pacman" | "aur" | "winget" | "scoop" | "choco" | "apt" | "dnf" | "flatpak"
+            | "brew" => ("packages", provider),
             _ => ("toolchains", provider),
         };
         append_item_to_section(&manifest_path, section, field, pkg_id.trim())?;

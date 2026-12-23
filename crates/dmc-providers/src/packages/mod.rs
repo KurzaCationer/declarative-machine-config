@@ -1,6 +1,10 @@
+pub mod apt;
 pub mod aur;
 pub mod bootstrap;
+pub mod brew;
 pub mod choco;
+pub mod dnf;
+pub mod flatpak;
 pub mod pacman;
 pub mod scoop;
 pub mod winget;
@@ -10,9 +14,13 @@ use std::sync::Arc;
 
 use dmc_core::Provider;
 
+pub use apt::AptProvider;
 pub use aur::AurProvider;
 pub use bootstrap::{BootstrapPrompter, DefaultBootstrapPrompter};
+pub use brew::BrewProvider;
 pub use choco::ChocoProvider;
+pub use dnf::DnfProvider;
+pub use flatpak::FlatpakProvider;
 pub use pacman::PacmanProvider;
 pub use scoop::{ScoopBucketProvider, ScoopProvider};
 pub use winget::WingetProvider;
@@ -53,6 +61,10 @@ pub fn default_provider_registry(
         Box::new(ScoopProvider::new(Arc::clone(&prompter))),
     );
     map.insert("choco".into(), Box::new(ChocoProvider::new(prompter)));
+    map.insert("apt".into(), Box::new(AptProvider));
+    map.insert("dnf".into(), Box::new(DnfProvider));
+    map.insert("flatpak".into(), Box::new(FlatpakProvider));
+    map.insert("brew".into(), Box::new(BrewProvider));
 
     // Phase 2: Dev toolchains & editor extensions.
     map.insert("mise".into(), Box::new(MiseProvider));
