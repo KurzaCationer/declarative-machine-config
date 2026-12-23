@@ -1,17 +1,44 @@
+# Primary CI Workflow wired to Stack CI Gate (`_stack-ci-gate.yml`).
+#
+# SECURITY / CORRECTNESS INVARIANT:
+#   DO NOT add `edited` or `labeled` to `on.pull_request.types` in this file.
+#   Doing so allows a PR title/description edit or unrelated label to create a
+#   skipped run on the same commit SHA, which GitHub Branch Protection treats as
+#   passing — overwriting a previous red failure with green.
+#   Use `stack-ci-retrigger.yml` for base-retarget / `run-ci` label reruns.
+
 name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+permissions:
+  contents: read
+
 jobs:
+  stack-gate:
+    uses: ./.github/workflows/_stack-ci-gate.yml
+    permissions:
+      contents: read
+      pull-requests: read
+    with:
+      bottom-n: 1
+      run-top: true
+      force-run-label: run-ci
+      settle-wait-seconds: 25
+
   archlinux:
     name: Arch Linux (tests + smoke)
+    needs: stack-gate
+    if: ${{ !cancelled() && needs.stack-gate.outputs.should-run != 'false' }}
     runs-on: ubuntu-latest
     container: archlinux:latest
     steps:
@@ -41,6 +68,8 @@ jobs:
 
   windows:
     name: Windows 11 (tests + smoke)
+    needs: stack-gate
+    if: ${{ !cancelled() && needs.stack-gate.outputs.should-run != 'false' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -61,6 +90,40 @@ jobs:
       - name: Layer 4 smoke test (Windows)
         shell: pwsh
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File .github/scripts/smoke-windows.ps1
+
+  ci-required:
+    name: CI Required
+    needs: [stack-gate, archlinux, windows]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Aggregate CI results
+        uses: actions/github-script@v9
+        env:
+          NEEDS_JSON: ${{ toJson(needs) }}
+        with:
+          script: |
+            const needs = JSON.parse(process.env.NEEDS_JSON);
+            const gate = needs['stack-gate'];
+            const shouldRun = gate?.outputs?.['should-run'];
+            const reason = gate?.outputs?.reason || 'unknown';
+            const jobEntries = Object.entries(needs).filter(([name]) => name !== 'stack-gate');
+
+            // Mid-stack PR intentionally skipped by the stack gate.
+            if (shouldRun === 'false') {
+              core.info(`CI skipped by stack gate (${reason}). Marking required check as passing.`);
+              return;
+            }
+
+            // Otherwise CI was required to run (including fail-open when shouldRun is empty/undefined).
+            const nonSuccess = jobEntries.filter(([, job]) => job.result !== 'success');
+            if (nonSuccess.length > 0) {
+              const details = nonSuccess.map(([name, job]) => `${name}=${job.result}`).join(', ');
+              core.setFailed(`Required CI jobs did not succeed (${reason}): ${details}`);
+              return;
+            }
+
+            core.info(`All ${jobEntries.length} CI jobs succeeded (${reason}).`);
 
   nightly:
     name: Nightly release
