@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::command::CommandSpec;
 use crate::error::{CoreError, Result};
-use crate::manifest::DotfileMode;
+use crate::manifest::{DotfileMode, GitUpdateMode, OsScope, RegistryValueType};
 
 /// Deterministic execution phase order for every `Sync`.
 #[derive(
@@ -21,7 +22,7 @@ pub enum ExecutionPhase {
     DirectoriesAndRepos = 3,
     /// Phase 4: Dotfiles & rendered configs.
     Dotfiles = 4,
-    /// Phase 5: OS settings & services (Registry, Env/PATH, systemd, /etc files).
+    /// Phase 5: OS settings, services, `/etc` files & escape-hatch Tasks.
     OsSettings = 5,
     /// Phase 6: Prune tool-created Orphans in reverse dependency order.
     PruneOrphans = 6,
@@ -49,7 +50,8 @@ impl ExecutionPhase {
 pub enum Provenance {
     /// Created/installed by `dmc`; eligible for removal as an Orphan if dropped from config.
     Installed,
-    /// Existed on the Machine prior to `dmc` management; never uninstalled or deleted on prune.
+    /// Existed on the Machine prior to `dmc` management; never uninstalled or deleted on prune
+    /// (unless a reversible OS setting recorded a modified prior state to restore).
     PreExisting,
 }
 
@@ -96,6 +98,66 @@ impl fmt::Display for PackageProviderKind {
     }
 }
 
+/// Dev-ecosystem toolchain & editor extension providers (Milestone 2, Phase 2).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolchainProviderKind {
+    Mise,
+    RustupToolchain,
+    RustupComponent,
+    RustupTarget,
+    Cargo,
+    Uv,
+    Npm,
+    Pnpm,
+    Vscode,
+    Vscodium,
+    Cursor,
+}
+
+impl ToolchainProviderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mise => "mise",
+            Self::RustupToolchain => "rustup-toolchain",
+            Self::RustupComponent => "rustup-component",
+            Self::RustupTarget => "rustup-target",
+            Self::Cargo => "cargo",
+            Self::Uv => "uv",
+            Self::Npm => "npm",
+            Self::Pnpm => "pnpm",
+            Self::Vscode => "vscode",
+            Self::Vscodium => "vscodium",
+            Self::Cursor => "cursor",
+        }
+    }
+
+    /// Lower number runs earlier within Phase 2.
+    pub fn phase_order(self) -> u8 {
+        match self {
+            Self::Mise => 10,
+            Self::RustupToolchain => 20,
+            Self::RustupComponent => 22,
+            Self::RustupTarget => 24,
+            Self::Cargo => 30,
+            Self::Uv => 40,
+            Self::Npm => 50,
+            Self::Pnpm => 55,
+            Self::Vscode => 60,
+            Self::Vscodium => 62,
+            Self::Cursor => 64,
+        }
+    }
+}
+
+impl fmt::Display for ToolchainProviderKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Canonical identifier for a Resource: `<provider>:<id>`.
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
@@ -115,7 +177,7 @@ impl ResourceId {
         if provider.is_empty() || id.is_empty() {
             return Err(CoreError::InvalidResourceId(raw.to_string()));
         }
-        if provider == "dotfile" {
+        if matches!(provider, "dotfile" | "directory" | "git-repo" | "etc-file") {
             let norm = normalize_target_path(id)?;
             return Ok(Self::new(provider, &norm));
         }
@@ -308,7 +370,7 @@ fn detect_distro(os: &str) -> String {
     os.to_string()
 }
 
-/// Normalize a dotfile target path cross-platform for collision detection and ResourceId keys.
+/// Normalize a dotfile/directory/repo/etc target path cross-platform for collision detection and ResourceId keys.
 ///
 /// Relative paths and `~/`-prefixed paths normalize to forward-slash relative-to-home form
 /// (e.g. `~/.config/nvim/init.lua` -> `.config/nvim/init.lua`).
@@ -378,7 +440,7 @@ pub fn normalize_target_path(raw: &str) -> Result<String> {
     Ok(format!("{prefix}{}", segments.join("/")))
 }
 
-/// Expand a normalized dotfile target against `home_dir`.
+/// Expand a normalized target path against `home_dir`.
 pub fn expand_target_path(normalized_target: &str, home_dir: &Path) -> PathBuf {
     let is_unix_abs = normalized_target.starts_with('/');
     let is_win_abs = normalized_target.len() >= 3
@@ -420,6 +482,82 @@ pub fn validate_relative_source_path(raw: &str) -> Result<String> {
     normalize_target_path(&slashed)
 }
 
+/// Validate and normalize a Windows Registry key (`HKCU\...` or `HKLM\...`).
+///
+/// Returns `(hive_short, subkey, canonical_display_key)`.
+pub fn normalize_registry_key(raw: &str) -> Result<(String, String, String)> {
+    let trimmed = raw.trim().replace('/', "\\");
+    let trimmed = trimmed.trim_end_matches('\\');
+    let Some((raw_hive, subkey)) = trimmed.split_once('\\') else {
+        return Err(CoreError::InvalidPath {
+            path: raw.to_string(),
+            reason: "registry key must be '<HKCU|HKLM>\\<subkey>'".to_string(),
+        });
+    };
+    let hive = match raw_hive.to_ascii_uppercase().as_str() {
+        "HKCU" | "HKEY_CURRENT_USER" => "HKCU",
+        "HKLM" | "HKEY_LOCAL_MACHINE" => "HKLM",
+        _ => {
+            return Err(CoreError::InvalidPath {
+                path: raw.to_string(),
+                reason: "only HKCU and HKLM registry hives are supported".to_string(),
+            });
+        }
+    };
+    let subkey = subkey.trim_matches('\\');
+    if subkey.is_empty() {
+        return Err(CoreError::InvalidPath {
+            path: raw.to_string(),
+            reason: "registry subkey must not be empty".to_string(),
+        });
+    }
+    Ok((
+        hive.to_string(),
+        subkey.to_string(),
+        format!("{hive}\\{subkey}"),
+    ))
+}
+
+/// Parse an octal Unix permission mode string (e.g. `"0644"`, `"700"`).
+pub fn parse_octal_mode(raw: &str) -> Result<u32> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 3
+        || trimmed.len() > 4
+        || !trimmed.bytes().all(|b| (b'0'..=b'7').contains(&b))
+    {
+        return Err(CoreError::InvalidPath {
+            path: raw.to_string(),
+            reason: "mode must be a 3- or 4-digit octal string (e.g. '0644' or '0700')".to_string(),
+        });
+    }
+    u32::from_str_radix(trimmed, 8).map_err(|_| CoreError::InvalidPath {
+        path: raw.to_string(),
+        reason: "invalid octal mode".to_string(),
+    })
+}
+
+/// Build a shell `CommandSpec` for Tasks and Hooks respecting `shell` override and target OS.
+pub fn shell_command_spec(
+    command: &str,
+    shell: Option<&str>,
+    target_os: &str,
+    elevated: bool,
+) -> CommandSpec {
+    let chosen = shell.unwrap_or(if target_os == "windows" { "cmd" } else { "sh" });
+    let spec = match chosen.to_ascii_lowercase().as_str() {
+        "cmd" | "cmd.exe" => CommandSpec::new("cmd", ["/C", command]),
+        "pwsh" | "pwsh.exe" => CommandSpec::new("pwsh", ["-NoProfile", "-Command", command]),
+        "powershell" | "powershell.exe" => {
+            CommandSpec::new("powershell", ["-NoProfile", "-Command", command])
+        }
+        "bash" => CommandSpec::new("bash", ["-c", command]),
+        "zsh" => CommandSpec::new("zsh", ["-c", command]),
+        "sh" => CommandSpec::new("sh", ["-c", command]),
+        other => CommandSpec::new(other, ["-c", command]),
+    };
+    spec.elevated(elevated)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesiredPackage {
     pub provider: PackageProviderKind,
@@ -436,15 +574,224 @@ pub struct DesiredScoopBucket {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesiredToolchainItem {
+    pub provider: ToolchainProviderKind,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolchain: Option<String>,
+    pub origins: Vec<ResourceOrigin>,
+}
+
+impl DesiredToolchainItem {
+    pub fn canonical_item_id(&self) -> String {
+        if let Some(tc) = &self.toolchain {
+            format!("{tc}:{}", self.id)
+        } else {
+            self.id.clone()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesiredDotfile {
     pub source_rel: String,
     pub source_path: PathBuf,
     pub target_normalized: String,
     pub mode: DotfileMode,
     pub is_template: bool,
+    #[serde(default)]
+    pub encrypted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_identity: Option<String>,
     pub override_existing: bool,
     pub executable: Option<bool>,
     pub origin: ResourceOrigin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesiredDirectory {
+    pub path_normalized: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    pub origins: Vec<ResourceOrigin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesiredGitRepo {
+    pub url: String,
+    pub target_normalized: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub update: GitUpdateMode,
+    #[serde(default)]
+    pub override_existing: bool,
+    pub origin: ResourceOrigin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesiredRegistryValue {
+    pub hive: String,
+    pub subkey: String,
+    pub key_normalized: String,
+    pub name: String,
+    pub value_type: RegistryValueType,
+    pub value_json: serde_json::Value,
+    #[serde(default)]
+    pub override_existing: bool,
+    pub origin: ResourceOrigin,
+}
+
+impl DesiredRegistryValue {
+    pub fn canonical_item_id(&self) -> String {
+        let name = if self.name.is_empty() {
+            "@"
+        } else {
+            &self.name
+        };
+        format!("{}\\{}\\{name}", self.hive, self.subkey)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesiredEnvVar {
+    pub name: String,
+    pub value: String,
+    pub scope: OsScope,
+    #[serde(default)]
+    pub override_existing: bool,
+    pub origin: ResourceOrigin,
+}
+
+impl DesiredEnvVar {
+    pub fn canonical_item_id(&self) -> String {
+        format!("{}:{}", self.scope.canonical_env().as_str(), self.name)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesiredPathEntry {
+    pub entry: String,
+    pub entry_normalized: String,
+    pub scope: OsScope,
+    pub origins: Vec<ResourceOrigin>,
+}
+
+impl DesiredPathEntry {
+    pub fn canonical_item_id(&self) -> String {
+        format!(
+            "{}:{}",
+            self.scope.canonical_env().as_str(),
+            self.entry_normalized
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesiredSystemdUnit {
+    pub unit: String,
+    pub scope: OsScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+    #[serde(default)]
+    pub override_existing: bool,
+    pub origin: ResourceOrigin,
+}
+
+impl DesiredSystemdUnit {
+    pub fn canonical_item_id(&self) -> String {
+        format!("{}:{}", self.scope.canonical_systemd().as_str(), self.unit)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesiredEtcFile {
+    pub source_rel: String,
+    pub source_path: PathBuf,
+    pub target_normalized: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    pub is_template: bool,
+    #[serde(default)]
+    pub encrypted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_identity: Option<String>,
+    #[serde(default)]
+    pub override_existing: bool,
+    pub origin: ResourceOrigin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesiredTask {
+    pub name: String,
+    pub check: String,
+    pub apply: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove: Option<String>,
+    #[serde(default)]
+    pub elevated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub override_existing: bool,
+    pub origin: ResourceOrigin,
+}
+
+/// Deduplicated reactive `on_change` Hook executed in Phase 7.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesiredHook {
+    pub name: String,
+    pub watch: Vec<String>,
+    pub command: String,
+    #[serde(default)]
+    pub elevated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub override_existing: bool,
+    pub origin: ResourceOrigin,
+}
+
+impl DesiredHook {
+    pub fn resource_id(&self) -> ResourceId {
+        ResourceId::new("hook", &self.name)
+    }
+
+    pub fn matches_resource(&self, id: &ResourceId) -> bool {
+        let candidate = id.as_str();
+        self.watch.iter().any(|pattern| {
+            let pat = pattern.trim();
+            if let Some(prefix) = pat.strip_suffix('*') {
+                if let Some((prov, rest)) = prefix.split_once(':') {
+                    if rest.is_empty() {
+                        return id.provider() == prov;
+                    }
+                    let trailing_slash = rest.ends_with('/') || rest.ends_with('\\');
+                    if matches!(prov, "dotfile" | "directory" | "git-repo" | "etc-file")
+                        && let Ok(norm) = normalize_target_path(rest)
+                    {
+                        let norm_prefix = if trailing_slash {
+                            format!("{prov}:{norm}/")
+                        } else {
+                            format!("{prov}:{norm}")
+                        };
+                        return candidate.starts_with(&norm_prefix);
+                    }
+                }
+                candidate.starts_with(prefix)
+            } else if let Ok(norm) = ResourceId::parse(pat) {
+                &norm == id
+            } else {
+                pat == candidate
+            }
+        })
+    }
+
+    pub fn matches_only_filter(&self, filter: &str) -> bool {
+        filter == "hook" || filter == self.name || self.origin.profile_name() == Some(filter)
+    }
 }
 
 /// A resolved declarative Resource ready for inspection, planning, and execution.
@@ -453,7 +800,16 @@ pub struct DesiredDotfile {
 pub enum DesiredResource {
     ScoopBucket(DesiredScoopBucket),
     Package(DesiredPackage),
+    Toolchain(DesiredToolchainItem),
+    Directory(DesiredDirectory),
+    GitRepo(DesiredGitRepo),
     Dotfile(DesiredDotfile),
+    RegistryValue(DesiredRegistryValue),
+    EnvVar(DesiredEnvVar),
+    PathEntry(DesiredPathEntry),
+    Systemd(DesiredSystemdUnit),
+    EtcFile(DesiredEtcFile),
+    Task(DesiredTask),
 }
 
 impl DesiredResource {
@@ -461,7 +817,16 @@ impl DesiredResource {
         match self {
             Self::ScoopBucket(b) => ResourceId::new("scoop-bucket", &b.name),
             Self::Package(p) => ResourceId::new(p.provider.as_str(), &p.id),
+            Self::Toolchain(t) => ResourceId::new(t.provider.as_str(), &t.canonical_item_id()),
+            Self::Directory(d) => ResourceId::new("directory", &d.path_normalized),
+            Self::GitRepo(r) => ResourceId::new("git-repo", &r.target_normalized),
             Self::Dotfile(d) => ResourceId::new("dotfile", &d.target_normalized),
+            Self::RegistryValue(r) => ResourceId::new("os-registry", &r.canonical_item_id()),
+            Self::EnvVar(e) => ResourceId::new("os-env", &e.canonical_item_id()),
+            Self::PathEntry(p) => ResourceId::new("os-path", &p.canonical_item_id()),
+            Self::Systemd(s) => ResourceId::new("systemd", &s.canonical_item_id()),
+            Self::EtcFile(f) => ResourceId::new("etc-file", &f.target_normalized),
+            Self::Task(t) => ResourceId::new("task", &t.name),
         }
     }
 
@@ -469,14 +834,31 @@ impl DesiredResource {
         match self {
             Self::ScoopBucket(_) => "scoop-bucket",
             Self::Package(p) => p.provider.as_str(),
+            Self::Toolchain(t) => t.provider.as_str(),
+            Self::Directory(_) => "directory",
+            Self::GitRepo(_) => "git-repo",
             Self::Dotfile(_) => "dotfile",
+            Self::RegistryValue(_) => "os-registry",
+            Self::EnvVar(_) => "os-env",
+            Self::PathEntry(_) => "os-path",
+            Self::Systemd(_) => "systemd",
+            Self::EtcFile(_) => "etc-file",
+            Self::Task(_) => "task",
         }
     }
 
     pub fn phase(&self) -> ExecutionPhase {
         match self {
             Self::ScoopBucket(_) | Self::Package(_) => ExecutionPhase::Packages,
+            Self::Toolchain(_) => ExecutionPhase::Toolchains,
+            Self::Directory(_) | Self::GitRepo(_) => ExecutionPhase::DirectoriesAndRepos,
             Self::Dotfile(_) => ExecutionPhase::Dotfiles,
+            Self::RegistryValue(_)
+            | Self::EnvVar(_)
+            | Self::PathEntry(_)
+            | Self::Systemd(_)
+            | Self::EtcFile(_)
+            | Self::Task(_) => ExecutionPhase::OsSettings,
         }
     }
 
@@ -485,7 +867,16 @@ impl DesiredResource {
             // Scoop buckets must be added before scoop packages install.
             Self::ScoopBucket(_) => 45,
             Self::Package(p) => p.provider.phase_order(),
+            Self::Toolchain(t) => t.provider.phase_order(),
+            Self::Directory(_) => 10,
+            Self::GitRepo(_) => 20,
             Self::Dotfile(_) => 0,
+            Self::RegistryValue(_) => 10,
+            Self::EnvVar(_) => 20,
+            Self::PathEntry(_) => 30,
+            Self::EtcFile(_) => 40,
+            Self::Systemd(_) => 50,
+            Self::Task(_) => 90,
         }
     }
 
@@ -497,10 +888,37 @@ impl DesiredResource {
         if filter == "scoop" && self.provider() == "scoop-bucket" {
             return true;
         }
+        // Let `--only rustup` include toolchains, components, and targets.
+        if filter == "rustup"
+            && matches!(
+                self.provider(),
+                "rustup-toolchain" | "rustup-component" | "rustup-target"
+            )
+        {
+            return true;
+        }
+        // Let `--only os` include all OS setting providers.
+        if filter == "os"
+            && matches!(
+                self.provider(),
+                "os-registry" | "os-env" | "os-path" | "systemd" | "etc-file"
+            )
+        {
+            return true;
+        }
         match self {
             Self::ScoopBucket(b) => b.origins.iter().any(|o| o.profile_name() == Some(filter)),
             Self::Package(p) => p.origins.iter().any(|o| o.profile_name() == Some(filter)),
+            Self::Toolchain(t) => t.origins.iter().any(|o| o.profile_name() == Some(filter)),
+            Self::Directory(d) => d.origins.iter().any(|o| o.profile_name() == Some(filter)),
+            Self::PathEntry(p) => p.origins.iter().any(|o| o.profile_name() == Some(filter)),
+            Self::GitRepo(r) => r.origin.profile_name() == Some(filter),
             Self::Dotfile(d) => d.origin.profile_name() == Some(filter),
+            Self::RegistryValue(r) => r.origin.profile_name() == Some(filter),
+            Self::EnvVar(e) => e.origin.profile_name() == Some(filter),
+            Self::Systemd(s) => s.origin.profile_name() == Some(filter),
+            Self::EtcFile(f) => f.origin.profile_name() == Some(filter),
+            Self::Task(t) => t.origin.profile_name() == Some(filter),
         }
     }
 }
@@ -532,5 +950,35 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(a.provider(), "dotfile");
         assert_eq!(a.item_id(), ".bashrc");
+    }
+
+    #[test]
+    fn normalizes_registry_keys_and_rejects_unsupported_hives() {
+        let (hive, subkey, full) =
+            normalize_registry_key("HKEY_CURRENT_USER/Software/MyApp/").unwrap();
+        assert_eq!(hive, "HKCU");
+        assert_eq!(subkey, "Software\\MyApp");
+        assert_eq!(full, "HKCU\\Software\\MyApp");
+
+        let (hive2, _, _) = normalize_registry_key("hklm\\SYSTEM\\Test").unwrap();
+        assert_eq!(hive2, "HKLM");
+        assert!(normalize_registry_key("HKCR\\Something").is_err());
+        assert!(normalize_registry_key("HKCU\\").is_err());
+    }
+
+    #[test]
+    fn hook_matches_exact_and_prefix_patterns() {
+        let hook = DesiredHook {
+            name: "reload".into(),
+            watch: vec!["dotfile:~/.config/hypr/*".into(), "pacman:hyprland".into()],
+            command: "hyprctl reload".into(),
+            elevated: false,
+            shell: None,
+            override_existing: false,
+            origin: ResourceOrigin::Profile("base".into()),
+        };
+        assert!(hook.matches_resource(&ResourceId::new("dotfile", ".config/hypr/hyprland.conf")));
+        assert!(hook.matches_resource(&ResourceId::new("pacman", "hyprland")));
+        assert!(!hook.matches_resource(&ResourceId::new("dotfile", ".bashrc")));
     }
 }

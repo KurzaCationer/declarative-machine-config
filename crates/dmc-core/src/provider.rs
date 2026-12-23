@@ -138,6 +138,12 @@ pub trait Provider: Send + Sync {
         false
     }
 
+    /// Returns true if a `PreExisting` ledger entry records a prior state that this
+    /// Provider should restore when the Resource is removed from config (e.g. OS settings).
+    fn can_prune_pre_existing(&self, _entry: &LedgerEntry) -> bool {
+        false
+    }
+
     fn inspect(
         &self,
         ctx: &ProviderContext<'_>,

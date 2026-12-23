@@ -192,6 +192,31 @@ pub fn run_elevated_worker(
                 };
                 write_ndjson_line(&mut writer, &resp)?;
             }
+            WorkerRequest::RunHook { hook, yes } => {
+                let ctx = ProviderContext {
+                    repo_dir: ctx_base.repo_dir,
+                    home_dir: ctx_base.home_dir,
+                    state_dir: ctx_base.state_dir,
+                    facts: ctx_base.facts,
+                    vars: ctx_base.vars,
+                    aur_helper: ctx_base.aur_helper,
+                    runner: ctx_base.runner,
+                    secrets: ctx_base.secrets.clone(),
+                    yes,
+                    dry_run: false,
+                    interactive: ctx_base.interactive,
+                    read_only: false,
+                };
+                let resp = match dmc_core::execute_hook_local(&ctx, &hook) {
+                    Ok(outcome) => WorkerResponse::Completed {
+                        outcome: Box::new(outcome),
+                    },
+                    Err(e) => WorkerResponse::Error {
+                        message: e.to_string(),
+                    },
+                };
+                write_ndjson_line(&mut writer, &resp)?;
+            }
             WorkerRequest::Upgrade { provider, yes } => {
                 let Some(p) = providers.get(&provider) else {
                     write_ndjson_line(

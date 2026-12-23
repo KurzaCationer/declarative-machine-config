@@ -14,28 +14,37 @@ pub mod worker;
 
 pub use command::{CommandOutput, CommandRunner, CommandSpec, SystemCommandRunner};
 pub use engine::{
-    ActionExecutionResult, ElevationSession, SyncExecutionReport, SyncOptions, SyncPlan,
-    build_plan, execute_plan,
+    ActionExecutionResult, ElevationSession, HookExecutionResult, PlannedHook, SyncExecutionReport,
+    SyncOptions, SyncPlan, build_plan, execute_hook_local, execute_plan,
 };
 pub use error::{CoreError, Result};
 pub use manifest::{
-    DotfileEntry, DotfileMode, MachineManifest, PackageEntry, PackagesConfig, ProfileManifest,
-    ScoopBucketEntry, WhenCondition, combined_json_schema,
+    DirectoryEntry, DotfileEntry, DotfileMode, EnvVarEntry, EtcFileEntry, GitRepoEntry,
+    GitUpdateMode, HookEntry, LocalOverrides, MachineManifest, OsScope, OsSettingsConfig,
+    PackageEntry, PackagesConfig, PathEntry, ProfileManifest, RegistryEntry, RegistryValueType,
+    RustupEntry, ScoopBucketEntry, SecretsConfig, SystemdEntry, TaskEntry, ToolchainsConfig,
+    WhenCondition, combined_json_schema,
 };
 pub use model::{
-    DesiredDotfile, DesiredPackage, DesiredResource, DesiredScoopBucket, ExecutionPhase,
-    MachineFacts, PackageProviderKind, Provenance, ResourceId, ResourceOrigin,
-    normalize_target_path,
+    DesiredDirectory, DesiredDotfile, DesiredEnvVar, DesiredEtcFile, DesiredGitRepo, DesiredHook,
+    DesiredPackage, DesiredPathEntry, DesiredRegistryValue, DesiredResource, DesiredScoopBucket,
+    DesiredSystemdUnit, DesiredTask, DesiredToolchainItem, ExecutionPhase, MachineFacts,
+    PackageProviderKind, Provenance, ResourceId, ResourceOrigin, ToolchainProviderKind,
+    expand_target_path, normalize_registry_key, normalize_target_path, parse_octal_mode,
+    shell_command_spec,
 };
 pub use provider::{
     ApplyOutcome, InspectState, PlannedAction, PlannedActionKind, Provider, ProviderContext,
     ProviderHealth,
 };
 pub use resolver::{
-    DanglingExclude, ResolvedMachine, load_local_vars, load_machine_manifest, load_repo_manifests,
-    resolve_machine, resolve_machine_from_repo,
+    DanglingExclude, ResolvedMachine, load_local_overrides, load_local_vars, load_machine_manifest,
+    load_repo_manifests, resolve_machine, resolve_machine_from_repo,
 };
-pub use secrets::{PlaceholderSecretResolver, RecordingSecretResolver, SecretResolver};
+pub use secrets::{
+    PlaceholderSecretResolver, RecordingSecretResolver, SecretResolver, redact_secret,
+    validate_pass_uri,
+};
 pub use state::{LedgerEntry, StateLedger, hash_bytes, hash_source_and_vars};
 pub use status::{SyncHealth, SyncStatus};
 pub use validate::{

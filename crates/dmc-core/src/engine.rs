@@ -5,7 +5,9 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
-use crate::model::{DesiredResource, ExecutionPhase, Provenance, ResourceId};
+use crate::model::{
+    DesiredHook, DesiredResource, ExecutionPhase, Provenance, ResourceId, shell_command_spec,
+};
 use crate::provider::{ApplyOutcome, PlannedAction, PlannedActionKind, Provider, ProviderContext};
 use crate::resolver::ResolvedMachine;
 use crate::state::{LedgerEntry, StateLedger};
@@ -43,9 +45,17 @@ impl PlanItem {
     }
 }
 
+/// Phase 7 reactive Hook scheduled when one or more watched Resources are planned to change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedHook {
+    pub hook: DesiredHook,
+    pub triggered_by: Vec<ResourceId>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SyncPlan {
     pub items: Vec<PlanItem>,
+    pub hooks: Vec<PlannedHook>,
     pub skipped_pre_existing_orphans: Vec<ResourceId>,
 }
 
@@ -83,6 +93,7 @@ impl SyncPlan {
         self.items
             .iter()
             .any(|i| i.action().elevated && i.action().kind.is_mutating())
+            || self.hooks.iter().any(|h| h.hook.elevated)
     }
 }
 
@@ -95,9 +106,19 @@ pub struct ActionExecutionResult {
     pub outcome: ApplyOutcome,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HookExecutionResult {
+    pub name: String,
+    pub elevated: bool,
+    pub triggered_by: Vec<ResourceId>,
+    pub outcome: ApplyOutcome,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SyncExecutionReport {
     pub results: Vec<ActionExecutionResult>,
+    #[serde(default)]
+    pub hook_results: Vec<HookExecutionResult>,
     pub errors: Vec<String>,
     pub aborted: bool,
 }
@@ -149,15 +170,14 @@ pub fn build_plan(
         });
     }
 
-    // Phase 6: schedule Orphans (tool-installed resources missing from active config).
+    // Phase 6: schedule Orphans (tool-installed resources or reversible OS settings with prior state).
     let mut prunes: Vec<(u8, String, LedgerEntry, PlannedAction)> = Vec::new();
     for (id, entry) in &ledger.resources {
         if active_ids.contains(id) {
             continue;
         }
         if let Some(filter) = only
-            && entry.provider != filter
-            && !(filter == "scoop" && entry.provider == "scoop-bucket")
+            && !entry_matches_only_filter(entry, filter)
         {
             continue;
         }
@@ -166,11 +186,11 @@ pub fn build_plan(
         };
 
         match entry.provenance {
-            Provenance::PreExisting => {
-                // Never uninstall or delete pre-existing resources!
+            Provenance::PreExisting if !provider.can_prune_pre_existing(entry) => {
+                // Never uninstall or delete unmodified pre-existing resources!
                 plan.skipped_pre_existing_orphans.push(id.clone());
             }
-            Provenance::Installed => {
+            Provenance::Installed | Provenance::PreExisting => {
                 let action = provider.plan_prune(entry);
                 let order = prune_priority(&entry.provider);
                 prunes.push((order, id.to_string(), entry.clone(), action));
@@ -178,7 +198,7 @@ pub fn build_plan(
         }
     }
 
-    // Reverse dependency order for pruning (e.g. dotfiles -> aur -> pacman -> scoop -> scoop-bucket).
+    // Reverse dependency order for pruning across Phases 1..=5.
     prunes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     for (_, _, ledger_entry, action) in prunes {
         plan.items.push(PlanItem::Prune {
@@ -214,27 +234,93 @@ pub fn build_plan(
             })
     });
 
+    // Phase 7: schedule deduplicated reactive `on_change` Hooks watching any planned mutating Resource.
+    let mutating_ids: Vec<ResourceId> = plan
+        .items
+        .iter()
+        .filter(|i| i.action().kind.is_mutating())
+        .map(|i| i.action().resource_id.clone())
+        .collect();
+    let mut seen_hooks: BTreeSet<String> = BTreeSet::new();
+    for hook in &resolved.hooks {
+        if !seen_hooks.insert(hook.name.clone()) {
+            continue;
+        }
+        let triggered_by: Vec<ResourceId> = mutating_ids
+            .iter()
+            .filter(|id| hook.matches_resource(id))
+            .cloned()
+            .collect();
+        if !triggered_by.is_empty() {
+            plan.hooks.push(PlannedHook {
+                hook: hook.clone(),
+                triggered_by,
+            });
+        }
+    }
+
     Ok(plan)
+}
+
+fn entry_matches_only_filter(entry: &LedgerEntry, filter: &str) -> bool {
+    if entry.provider == filter {
+        return true;
+    }
+    if filter == "scoop" && entry.provider == "scoop-bucket" {
+        return true;
+    }
+    if filter == "rustup"
+        && matches!(
+            entry.provider.as_str(),
+            "rustup-toolchain" | "rustup-component" | "rustup-target"
+        )
+    {
+        return true;
+    }
+    if filter == "os"
+        && matches!(
+            entry.provider.as_str(),
+            "os-registry" | "os-env" | "os-path" | "systemd" | "etc-file"
+        )
+    {
+        return true;
+    }
+    false
 }
 
 fn prune_priority(provider: &str) -> u8 {
     match provider {
-        // OS settings / dotfiles first, then packages (reverse of install order), buckets last.
-        "dotfile" => 10,
-        "aur" => 20,
-        "pacman" => 30,
-        "scoop" => 40,
-        "scoop-bucket" => 50,
-        "choco" => 60,
-        "winget" => 70,
-        _ => 45,
+        // Reverse of Phases 1..=5: tasks -> OS settings -> dotfiles -> repos/dirs -> toolchains -> packages.
+        "task" => 10,
+        "etc-file" => 15,
+        "systemd" => 20,
+        "os-path" => 25,
+        "os-env" => 30,
+        "os-registry" => 35,
+        "dotfile" => 40,
+        "git-repo" => 45,
+        "directory" => 50,
+        "vscode" | "vscodium" | "cursor" => 55,
+        "pnpm" | "npm" => 60,
+        "uv" => 65,
+        "cargo" => 70,
+        "rustup-target" | "rustup-component" => 72,
+        "rustup-toolchain" => 74,
+        "mise" => 78,
+        "aur" => 80,
+        "pacman" => 85,
+        "scoop" => 90,
+        "scoop-bucket" => 95,
+        "choco" => 100,
+        "winget" => 105,
+        _ => 68,
     }
 }
 
 /// Execute a SyncPlan incrementally, persisting `state.json` atomically after each individual resource.
 ///
-/// Privileged operations are routed through a single lazily opened `ElevationSession` so the user
-/// sees at most one `sudo`/UAC prompt across the entire Sync.
+/// Privileged operations (including Phase 7 elevated Hooks) are routed through a single lazily opened
+/// `ElevationSession` so the user sees at most one `sudo`/UAC prompt across the entire Sync.
 pub fn execute_plan<F>(
     ctx: &ProviderContext<'_>,
     plan: &SyncPlan,
@@ -249,6 +335,7 @@ where
 {
     let mut report = SyncExecutionReport::default();
     let mut elevation: Option<Box<dyn ElevationSession>> = None;
+    let mut changed_ids: BTreeSet<ResourceId> = BTreeSet::new();
 
     if !options.dry_run && ledger.machine_id.is_none() && !options.machine_id.is_empty() {
         ledger.machine_id = Some(options.machine_id.clone());
@@ -322,18 +409,23 @@ where
                 match &outcome {
                     ApplyOutcome::Changed {
                         entry: Some(entry), ..
+                    } => {
+                        changed_ids.insert(action.resource_id.clone());
+                        ledger.record_and_save(state_path, entry.clone())?;
                     }
-                    | ApplyOutcome::Unchanged {
+                    ApplyOutcome::Changed { entry: None, .. } => {
+                        changed_ids.insert(action.resource_id.clone());
+                    }
+                    ApplyOutcome::Unchanged {
                         entry: Some(entry), ..
                     } => {
                         ledger.record_and_save(state_path, entry.clone())?;
                     }
                     ApplyOutcome::Pruned { .. } => {
+                        changed_ids.insert(action.resource_id.clone());
                         ledger.remove_and_save(state_path, &action.resource_id)?;
                     }
-                    ApplyOutcome::Changed { entry: None, .. }
-                    | ApplyOutcome::Unchanged { entry: None, .. }
-                    | ApplyOutcome::Skipped { .. } => {}
+                    ApplyOutcome::Unchanged { entry: None, .. } | ApplyOutcome::Skipped { .. } => {}
                 }
                 report.results.push(ActionExecutionResult {
                     resource_id: action.resource_id.clone(),
@@ -351,6 +443,83 @@ where
         }
     }
 
+    // Phase 7: execute deduplicated `on_change` Hooks only if watched Resources actually changed.
+    if !report.aborted {
+        let mut executed_hooks: BTreeSet<String> = BTreeSet::new();
+        for planned_hook in &plan.hooks {
+            if !executed_hooks.insert(planned_hook.hook.name.clone()) {
+                continue;
+            }
+            if options.dry_run {
+                report.hook_results.push(HookExecutionResult {
+                    name: planned_hook.hook.name.clone(),
+                    elevated: planned_hook.hook.elevated,
+                    triggered_by: planned_hook.triggered_by.clone(),
+                    outcome: ApplyOutcome::Skipped {
+                        message: format!("dry-run: hook {}", planned_hook.hook.name),
+                    },
+                });
+                continue;
+            }
+            let actually_triggered: Vec<ResourceId> = changed_ids
+                .iter()
+                .filter(|id| planned_hook.hook.matches_resource(id))
+                .cloned()
+                .collect();
+            if actually_triggered.is_empty() {
+                continue;
+            }
+
+            let hook_res = if planned_hook.hook.elevated && !options.is_elevated {
+                if elevation.is_none() {
+                    match open_elevation() {
+                        Ok(sess) => elevation = Some(sess),
+                        Err(err) => {
+                            report.errors.push(format!(
+                                "failed to acquire elevated session for hook {}: {err}",
+                                planned_hook.hook.name
+                            ));
+                            report.aborted = true;
+                            break;
+                        }
+                    }
+                }
+                let req = WorkerRequest::RunHook {
+                    hook: Box::new(planned_hook.hook.clone()),
+                    yes: options.yes,
+                };
+                match elevation.as_mut().unwrap().execute(&req) {
+                    Ok(WorkerResponse::Completed { outcome }) => Ok(*outcome),
+                    Ok(WorkerResponse::Error { message }) => Err(CoreError::Elevation(message)),
+                    Ok(WorkerResponse::Ack) => Err(CoreError::Elevation(
+                        "unexpected Ack response from elevated worker".to_string(),
+                    )),
+                    Err(err) => Err(err),
+                }
+            } else {
+                execute_hook_local(ctx, &planned_hook.hook)
+            };
+
+            match hook_res {
+                Ok(outcome) => {
+                    report.hook_results.push(HookExecutionResult {
+                        name: planned_hook.hook.name.clone(),
+                        elevated: planned_hook.hook.elevated,
+                        triggered_by: actually_triggered,
+                        outcome,
+                    });
+                }
+                Err(err) => {
+                    report
+                        .errors
+                        .push(format!("hook {}: {err}", planned_hook.hook.name));
+                    report.aborted = true;
+                    break;
+                }
+            }
+        }
+    }
+
     if let Some(mut sess) = elevation {
         let _ = sess.shutdown();
     }
@@ -364,6 +533,34 @@ where
     }
 
     Ok(report)
+}
+
+/// Run a Hook's command directly via `ctx.runner`. Also invoked by the elevated worker.
+pub fn execute_hook_local(ctx: &ProviderContext<'_>, hook: &DesiredHook) -> Result<ApplyOutcome> {
+    let spec = shell_command_spec(
+        &hook.command,
+        hook.shell.as_deref(),
+        &ctx.facts.os,
+        hook.elevated,
+    );
+    let out = ctx.runner.run(&spec)?;
+    if !out.success() {
+        return Err(CoreError::Provider {
+            provider: "hook".to_string(),
+            resource_id: hook.resource_id().to_string(),
+            message: format!(
+                "hook '{}' exited with {}: {}",
+                hook.name,
+                out.status_code,
+                out.stderr.trim()
+            ),
+        });
+    }
+    Ok(ApplyOutcome::Changed {
+        entry: None,
+        message: format!("ran hook:{}", hook.name),
+        backup_path: None,
+    })
 }
 
 fn execute_local_item(
