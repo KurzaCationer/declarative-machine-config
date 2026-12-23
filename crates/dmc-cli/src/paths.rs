@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 pub struct LocalConfig {
     pub machine_id: Option<String>,
     pub repo_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_interval_minutes: Option<u32>,
 }
 
 impl LocalConfig {
