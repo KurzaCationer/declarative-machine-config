@@ -73,6 +73,7 @@ pub fn render_template(
     let recorder = RecordingSecretResolver::new(secrets);
     let recorder_for_fn = recorder.clone();
     let mut env = Environment::new();
+    env.set_keep_trailing_newline(true);
     env.set_undefined_behavior(UndefinedBehavior::Strict);
     env.add_function(
         "secret",
