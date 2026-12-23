@@ -4,6 +4,7 @@ mod git_ops;
 mod monitor;
 mod paths;
 mod self_update;
+mod tray;
 
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -129,6 +130,12 @@ enum Commands {
     },
     /// Check Provider health, Config Repo validity, elevation state, and State Ledger integrity.
     Doctor,
+    /// Run the native desktop Drift indicator tray icon.
+    Tray {
+        /// Print current tray state/tooltip/actions as JSON and exit without starting a GUI/D-Bus loop.
+        #[arg(long)]
+        once: bool,
+    },
     /// Print the resolved local Config Repository path.
     RepoPath,
     /// Run a git command inside the local Config Repository.
@@ -431,6 +438,19 @@ fn run() -> Result<()> {
             &state_dir,
             configured_machine.as_deref(),
         ),
+        Commands::Tray { once } => {
+            let ctx = tray::TrayContext::from_paths(
+                &repo_dir,
+                &home_dir,
+                &state_dir,
+                configured_machine.as_deref(),
+            )?;
+            if once {
+                tray::print_once(&ctx, &runner)
+            } else {
+                tray::run_tray(ctx)
+            }
+        }
         Commands::ElevatedWorker {
             endpoint,
             token_file,
