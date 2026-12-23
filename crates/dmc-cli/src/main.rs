@@ -1,6 +1,7 @@
 mod auth;
 mod capture_cmd;
 mod git_ops;
+mod monitor;
 mod paths;
 
 use std::io::{self, IsTerminal, Write};
@@ -9,7 +10,6 @@ use std::process::Command;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
 use clap::{Parser, Subcommand, ValueEnum};
 use dmc_core::combined_json_schema;
 use dmc_core::command::{CommandRunner, CommandSpec, SystemCommandRunner};
@@ -21,13 +21,14 @@ use dmc_core::resolver::{
 };
 use dmc_core::secrets::{PlaceholderSecretResolver, SecretResolver};
 use dmc_core::state::StateLedger;
-use dmc_core::status::{SyncHealth, SyncStatus};
+use dmc_core::status::SyncStatus;
 use dmc_core::validate::{ValidationOptions, ValidationSeverity, validate_repo};
 use dmc_providers::{
     CompositeSecretResolver, ProtonPassResolver, WorkerClientOptions, WorkerServerOptions,
     default_provider_registry, is_process_elevated, open_elevated_session, run_elevated_worker,
 };
 
+use crate::monitor::{MonitorState, SchedulerSpec, SchedulerTarget};
 use crate::paths::{LocalConfig, resolve_paths};
 
 #[derive(Debug, Parser)]
@@ -89,6 +90,11 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = StatusFormat::Human)]
         format: StatusFormat,
     },
+    /// Manage the read-only background Drift monitor and OS login/timer scheduler.
+    Monitor {
+        #[command(subcommand)]
+        action: MonitorCommands,
+    },
     /// Pull local edits or untracked files/packages back into the Config Repository.
     Capture {
         /// File path or `<provider>:<package>` identifier.
@@ -147,6 +153,56 @@ enum StatusFormat {
     Json,
     Waybar,
     Prompt,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum MonitorTargetArg {
+    Linux,
+    Windows,
+}
+
+#[derive(Debug, Subcommand)]
+enum MonitorCommands {
+    /// Run a strictly read-only drift check and persist cached SyncStatus JSON.
+    Check {
+        /// Skip running when checks are paused.
+        #[arg(long)]
+        if_unpaused: bool,
+        #[arg(long, value_enum, default_value_t = StatusFormat::Human)]
+        format: StatusFormat,
+    },
+    /// Show monitor pause state, configured interval, and last cached SyncStatus.
+    Status {
+        #[arg(long, value_enum, default_value_t = StatusFormat::Human)]
+        format: StatusFormat,
+    },
+    /// Pause scheduled background drift checks.
+    Pause,
+    /// Resume scheduled background drift checks.
+    Resume,
+    /// Generate and register the OS login/timer scheduler (never elevated).
+    Install {
+        /// Check interval in minutes (defaults to configured interval or 15).
+        #[arg(long)]
+        interval_minutes: Option<u32>,
+        /// Also register `dmc tray` to start at login.
+        #[arg(long)]
+        with_tray: bool,
+        /// Print what would be written/registered without modifying OS state.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove the registered OS drift scheduler and generated files.
+    Uninstall,
+    /// Render scheduler configuration files for a target OS without installing.
+    Render {
+        #[arg(long, value_enum)]
+        target: MonitorTargetArg,
+        #[arg(long, default_value_t = monitor::DEFAULT_CHECK_INTERVAL_MINUTES)]
+        interval_minutes: u32,
+        #[arg(long)]
+        with_tray: bool,
+    },
 }
 
 fn main() {
@@ -236,7 +292,17 @@ fn run() -> Result<()> {
                 yes,
                 only.as_deref(),
                 interactive,
-            )
+            )?;
+            if !dry_run {
+                monitor::refresh_status_best_effort(
+                    &runner,
+                    &repo_dir,
+                    &home_dir,
+                    &state_dir,
+                    Some(&machine_id),
+                );
+            }
+            Ok(())
         }
         Commands::Diff { only } => {
             let machine_id = require_machine_id(configured_machine)?;
@@ -257,12 +323,27 @@ fn run() -> Result<()> {
             configured_machine.as_deref(),
             format,
         ),
+        Commands::Monitor { action } => cmd_monitor(
+            &runner,
+            &repo_dir,
+            &home_dir,
+            &state_dir,
+            configured_machine.as_deref(),
+            action,
+        ),
         Commands::Capture { target, profile } => {
             let machine_id = require_machine_id(configured_machine)?;
             let local_vars = load_local_vars(&state_dir.join("local.toml"))?;
             let resolved = resolve_machine_from_repo(&repo_dir, &machine_id, None, &local_vars)?;
             let msg = capture_cmd::run_capture(&resolved, &home_dir, &target, profile.as_deref())?;
             println!("{msg}");
+            monitor::refresh_status_best_effort(
+                &runner,
+                &repo_dir,
+                &home_dir,
+                &state_dir,
+                Some(&machine_id),
+            );
             Ok(())
         }
         Commands::Edit { path } => {
@@ -513,9 +594,11 @@ fn cmd_init(
         println!("scaffolded {}", machine_file.display());
     }
 
+    let existing_cfg = LocalConfig::load(state_dir).unwrap_or_default();
     LocalConfig {
         machine_id: Some(machine_id.clone()),
         repo_dir: Some(repo_dir.to_path_buf()),
+        check_interval_minutes: existing_cfg.check_interval_minutes,
     }
     .save(state_dir)?;
 
@@ -693,99 +776,10 @@ fn cmd_diff(
     Ok(())
 }
 
-fn cmd_status(
-    runner: &dyn CommandRunner,
-    repo_dir: &Path,
-    home_dir: &Path,
-    state_dir: &Path,
-    configured_machine: Option<&str>,
-    format: StatusFormat,
-) -> Result<()> {
-    let git_state = git_ops::inspect_git(runner, repo_dir);
-    let ledger = StateLedger::load(&state_dir.join("state.json")).unwrap_or_default();
-    let mut errors = Vec::new();
-    let mut pending_actions = 0;
-    let mut orphan_count = 0;
-    let mut drifted_dotfiles = 0;
-
-    if let Some(machine_id) = configured_machine {
-        match load_local_vars(&state_dir.join("local.toml")).and_then(|local_vars| {
-            resolve_machine_from_repo(repo_dir, machine_id, None, &local_vars)
-        }) {
-            Ok(resolved) => {
-                let providers = default_provider_registry(None, None);
-                let ctx = ProviderContext {
-                    repo_dir,
-                    home_dir,
-                    state_dir,
-                    facts: &resolved.facts,
-                    vars: &resolved.vars,
-                    aur_helper: &resolved.aur_helper,
-                    runner,
-                    secrets: Arc::new(PlaceholderSecretResolver),
-                    yes: false,
-                    dry_run: true,
-                    interactive: false,
-                    read_only: true,
-                };
-                match build_plan(&ctx, &resolved, &ledger, &providers, None) {
-                    Ok(plan) => {
-                        pending_actions = plan.mutating_count();
-                        orphan_count = plan.orphan_count();
-                        drifted_dotfiles = plan.drifted_dotfile_count();
-                    }
-                    Err(err) => errors.push(err.to_string()),
-                }
-            }
-            Err(err) => errors.push(err.to_string()),
-        }
-    }
-
-    let (state, summary) = if !errors.is_empty() {
-        (SyncHealth::Error, errors[0].clone())
-    } else if configured_machine.is_none() || !repo_dir.exists() {
-        (
-            SyncHealth::Unknown,
-            "not initialized (run `dmc init`)".to_string(),
-        )
-    } else if pending_actions > 0 {
-        (
-            SyncHealth::Drift,
-            format!("{pending_actions} pending action(s), {orphan_count} orphan(s)"),
-        )
-    } else if git_state.behind_commits > 0 {
-        (
-            SyncHealth::Behind,
-            format!("behind remote by {} commit(s)", git_state.behind_commits),
-        )
-    } else if git_state.dirty {
-        (
-            SyncHealth::Dirty,
-            "local config repository has uncommitted edits".to_string(),
-        )
-    } else {
-        (SyncHealth::Converged, "converged".to_string())
-    };
-
-    let status = SyncStatus {
-        state,
-        machine_id: configured_machine.map(str::to_string),
-        repo_dir: Some(repo_dir.display().to_string()),
-        repo_commit: git_state.commit,
-        repo_dirty: git_state.dirty,
-        behind_commits: git_state.behind_commits,
-        pending_actions,
-        orphan_count,
-        drifted_dotfiles,
-        last_sync_at: ledger.last_sync_at,
-        checked_at: Utc::now(),
-        summary,
-        errors,
-    };
-
+fn print_status(status: &SyncStatus, format: StatusFormat) -> Result<()> {
     match format {
         StatusFormat::Human => println!("{}", status.format_human()),
-        StatusFormat::Json => println!("{}", serde_json::to_string_pretty(&status)?),
+        StatusFormat::Json => println!("{}", serde_json::to_string_pretty(status)?),
         StatusFormat::Waybar => println!("{}", status.format_waybar()),
         StatusFormat::Prompt => {
             let p = status.format_prompt();
@@ -796,6 +790,159 @@ fn cmd_status(
     }
     Ok(())
 }
+
+fn cmd_status(
+    runner: &dyn CommandRunner,
+    repo_dir: &Path,
+    home_dir: &Path,
+    state_dir: &Path,
+    configured_machine: Option<&str>,
+    format: StatusFormat,
+) -> Result<()> {
+    let status =
+        monitor::compute_sync_status(runner, repo_dir, home_dir, state_dir, configured_machine);
+    print_status(&status, format)
+}
+
+fn cmd_monitor(
+    runner: &dyn CommandRunner,
+    repo_dir: &Path,
+    home_dir: &Path,
+    state_dir: &Path,
+    configured_machine: Option<&str>,
+    action: MonitorCommands,
+) -> Result<()> {
+    let cfg = LocalConfig::load(state_dir).unwrap_or_default();
+    match action {
+        MonitorCommands::Check {
+            if_unpaused,
+            format,
+        } => match monitor::run_drift_check(
+            runner,
+            repo_dir,
+            home_dir,
+            state_dir,
+            configured_machine,
+            if_unpaused,
+        )? {
+            Some(status) => print_status(&status, format),
+            None => {
+                if matches!(format, StatusFormat::Human) {
+                    println!("drift checks are paused; skipped");
+                }
+                Ok(())
+            }
+        },
+        MonitorCommands::Status { format } => {
+            let mstate = MonitorState::load(state_dir, cfg.check_interval_minutes)?;
+            let cached = monitor::load_cached_status(state_dir);
+            if matches!(format, StatusFormat::Json) {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "paused": mstate.paused,
+                        "paused_at": mstate.paused_at,
+                        "check_interval_minutes": mstate.check_interval_minutes,
+                        "last_status": cached,
+                    }))?
+                );
+            } else {
+                println!(
+                    "monitor: {} (interval: {}m)",
+                    if mstate.paused { "paused" } else { "active" },
+                    mstate.check_interval_minutes
+                );
+                if let Some(status) = cached {
+                    print_status(&status, format)?;
+                } else {
+                    println!("last status: <none yet; run `dmc monitor check`>");
+                }
+            }
+            Ok(())
+        }
+        MonitorCommands::Pause => {
+            let mut mstate = MonitorState::load(state_dir, cfg.check_interval_minutes)?;
+            mstate.set_paused(true);
+            mstate.save_atomic(state_dir)?;
+            println!("paused background drift checks");
+            Ok(())
+        }
+        MonitorCommands::Resume => {
+            let mut mstate = MonitorState::load(state_dir, cfg.check_interval_minutes)?;
+            mstate.set_paused(false);
+            mstate.save_atomic(state_dir)?;
+            println!("resumed background drift checks");
+            Ok(())
+        }
+        MonitorCommands::Install {
+            interval_minutes,
+            with_tray,
+            dry_run,
+        } => {
+            let mstate = MonitorState::load(state_dir, cfg.check_interval_minutes)?;
+            let interval = interval_minutes.unwrap_or(mstate.check_interval_minutes);
+            let spec = SchedulerSpec {
+                exe_path: std::env::current_exe().context("failed to determine dmc executable")?,
+                repo_dir: Some(repo_dir.to_path_buf()),
+                state_dir: Some(state_dir.to_path_buf()),
+                machine_id: configured_machine.map(str::to_string),
+                interval_minutes: interval,
+                with_tray,
+            };
+            let target = SchedulerTarget::host_default()?;
+            let steps =
+                monitor::install_scheduler(runner, home_dir, state_dir, target, &spec, dry_run)?;
+            for step in steps {
+                println!("{step}");
+            }
+            Ok(())
+        }
+        MonitorCommands::Uninstall => {
+            let target = SchedulerTarget::host_default()?;
+            let steps = monitor::uninstall_scheduler(runner, home_dir, state_dir, target)?;
+            for step in steps {
+                println!("{step}");
+            }
+            Ok(())
+        }
+        MonitorCommands::Render {
+            target,
+            interval_minutes,
+            with_tray,
+        } => {
+            let spec = SchedulerSpec {
+                exe_path: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("dmc")),
+                repo_dir: Some(repo_dir.to_path_buf()),
+                state_dir: Some(state_dir.to_path_buf()),
+                machine_id: configured_machine.map(str::to_string),
+                interval_minutes,
+                with_tray,
+            };
+            match target {
+                MonitorTargetArg::Linux => {
+                    let files = monitor::render_linux_scheduler(&spec)?;
+                    println!("# {SYSTEMD_SERVICE}\n{}", files.service);
+                    println!("# {SYSTEMD_TIMER}\n{}", files.timer);
+                    if let Some(desktop) = files.tray_desktop {
+                        println!("# {XDG_AUTOSTART}\n{desktop}");
+                    }
+                }
+                MonitorTargetArg::Windows => {
+                    let files = monitor::render_windows_scheduler(&spec)?;
+                    println!("# dmc-drift-check.xml\n{}", files.check_task_xml);
+                    if let Some(tray_xml) = files.tray_task_xml {
+                        println!("# dmc-tray.xml\n{tray_xml}");
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+const SYSTEMD_SERVICE: &str = monitor::SYSTEMD_SERVICE_NAME;
+const SYSTEMD_TIMER: &str = monitor::SYSTEMD_TIMER_NAME;
+const XDG_AUTOSTART: &str = monitor::XDG_AUTOSTART_NAME;
 
 fn cmd_edit(
     runner: &dyn CommandRunner,
