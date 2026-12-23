@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use dmc_core::command::CommandSpec;
 use dmc_core::model::{DesiredResource, ExecutionPhase, Provenance};
@@ -10,44 +9,12 @@ use dmc_core::provider::{
 use dmc_core::state::LocalStateEntry;
 use dmc_core::{CoreError, Result};
 
-use super::bootstrap::{BootstrapPrompter, DefaultBootstrapPrompter, declined_bootstrap_error};
-
-const SCOOP_BOOTSTRAP_CMD: &str = "Invoke-RestMethod -Uri https://get.scoop.sh | Invoke-Expression";
-
-fn ensure_scoop(ctx: &ProviderContext<'_>, prompter: &dyn BootstrapPrompter) -> Result<()> {
-    if ctx.runner.which("scoop").is_some() {
-        return Ok(());
+fn missing_scoop_error(provider: &str, resource: &DesiredResource) -> CoreError {
+    CoreError::Provider {
+        provider: provider.to_string(),
+        resource_id: resource.resource_id().to_string(),
+        message: "scoop is declared in your config but not installed on PATH".to_string(),
     }
-    if !ctx.interactive && !ctx.yes {
-        return Err(declined_bootstrap_error("scoop", SCOOP_BOOTSTRAP_CMD));
-    }
-    let approved = if ctx.yes {
-        true
-    } else {
-        prompter.confirm_bootstrap("scoop", SCOOP_BOOTSTRAP_CMD)?
-    };
-    if !approved {
-        return Err(declined_bootstrap_error("scoop", SCOOP_BOOTSTRAP_CMD));
-    }
-    let out = ctx.runner.run(&CommandSpec::new(
-        "powershell",
-        [
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "RemoteSigned",
-            "-Command",
-            SCOOP_BOOTSTRAP_CMD,
-        ],
-    ))?;
-    if !out.success() {
-        return Err(CoreError::Provider {
-            provider: "scoop".to_string(),
-            resource_id: "scoop".to_string(),
-            message: format!("failed to bootstrap scoop: {}", out.stderr.trim()),
-        });
-    }
-    ctx.runner.refresh_path();
-    Ok(())
 }
 
 /// Parse installed Scoop app or bucket names from `scoop list` / `scoop bucket list`.
@@ -69,21 +36,8 @@ fn list_contains_name(stdout: &str, name: &str) -> bool {
 }
 
 /// Declarative Scoop buckets Provider (user-space).
-pub struct ScoopBucketProvider {
-    prompter: Arc<dyn BootstrapPrompter>,
-}
-
-impl Default for ScoopBucketProvider {
-    fn default() -> Self {
-        Self::new(Arc::new(DefaultBootstrapPrompter))
-    }
-}
-
-impl ScoopBucketProvider {
-    pub fn new(prompter: Arc<dyn BootstrapPrompter>) -> Self {
-        Self { prompter }
-    }
-}
+#[derive(Debug, Default)]
+pub struct ScoopBucketProvider;
 
 impl Provider for ScoopBucketProvider {
     fn id(&self) -> &'static str {
@@ -167,7 +121,9 @@ impl Provider for ScoopBucketProvider {
         _action: &PlannedAction,
         local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
-        ensure_scoop(ctx, self.prompter.as_ref())?;
+        if ctx.runner.which("scoop").is_none() {
+            return Err(missing_scoop_error("scoop-bucket", resource));
+        }
         let (name, url) = match resource {
             DesiredResource::ScoopBucket(b) => (b.name.clone(), b.url.clone()),
             _ => {
@@ -230,28 +186,15 @@ impl Provider for ScoopBucketProvider {
             detail: if available {
                 "scoop found on PATH".to_string()
             } else {
-                "scoop not installed (will prompt to bootstrap on sync)".to_string()
+                "scoop not found on PATH".to_string()
             },
         }
     }
 }
 
 /// Windows Scoop packages Provider (user-space).
-pub struct ScoopProvider {
-    prompter: Arc<dyn BootstrapPrompter>,
-}
-
-impl Default for ScoopProvider {
-    fn default() -> Self {
-        Self::new(Arc::new(DefaultBootstrapPrompter))
-    }
-}
-
-impl ScoopProvider {
-    pub fn new(prompter: Arc<dyn BootstrapPrompter>) -> Self {
-        Self { prompter }
-    }
-}
+#[derive(Debug, Default)]
+pub struct ScoopProvider;
 
 impl Provider for ScoopProvider {
     fn id(&self) -> &'static str {
@@ -333,7 +276,9 @@ impl Provider for ScoopProvider {
         _action: &PlannedAction,
         local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
-        ensure_scoop(ctx, self.prompter.as_ref())?;
+        if ctx.runner.which("scoop").is_none() {
+            return Err(missing_scoop_error("scoop", resource));
+        }
         let pkg = resource.resource_id().item_id().to_string();
         let out = ctx
             .runner
@@ -396,7 +341,7 @@ impl Provider for ScoopProvider {
             detail: if available {
                 "scoop found on PATH".to_string()
             } else {
-                "scoop not installed (will prompt to bootstrap on sync)".to_string()
+                "scoop not found on PATH".to_string()
             },
         }
     }

@@ -86,19 +86,20 @@ assert_matches() {
   fi
 }
 
-# Milestone 3 smoke: monitor check/pause/resume/render, tray --once, Tier-2 doctor entries,
+# Milestone 3 smoke: tray check/pause/resume/render, tray --once, Tier-2 doctor entries,
 # idempotent scripts/install.sh (zero redownloads on matching version), and self-update.
-RENDER_OUT="$("$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke monitor render --target linux --interval-minutes 15 --with-tray)"
+RENDER_OUT="$("$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke tray render --target linux --interval-minutes 15)"
 assert_matches "$RENDER_OUT" "OnUnitActiveSec=15min"
-CHECK_OUT="$("$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke monitor check --format json)"
+assert_matches "$RENDER_OUT" "tray check --if-unpaused"
+CHECK_OUT="$("$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke tray check --format json)"
 assert_matches "$CHECK_OUT" '"state"'
 test -f "$TMP/state/status.json"
-"$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke monitor pause
-PAUSED_OUT="$("$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke monitor check --if-unpaused)"
+"$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke tray pause
+PAUSED_OUT="$("$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke tray check --if-unpaused)"
 assert_matches "$PAUSED_OUT" "paused"
 TRAY_OUT="$("$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke tray --once)"
 assert_matches "$TRAY_OUT" "Resume Checks"
-"$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke monitor resume
+"$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke tray resume
 
 DOCTOR_OUT="$("$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke doctor)"
 for prov in apt dnf flatpak brew; do

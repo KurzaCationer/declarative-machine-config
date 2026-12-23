@@ -52,15 +52,9 @@ pub fn default_provider_registry(
         Box::new(AurProvider::new(Arc::clone(&prompter))),
     );
     map.insert("winget".into(), Box::new(WingetProvider));
-    map.insert(
-        "scoop-bucket".into(),
-        Box::new(ScoopBucketProvider::new(Arc::clone(&prompter))),
-    );
-    map.insert(
-        "scoop".into(),
-        Box::new(ScoopProvider::new(Arc::clone(&prompter))),
-    );
-    map.insert("choco".into(), Box::new(ChocoProvider::new(prompter)));
+    map.insert("scoop-bucket".into(), Box::new(ScoopBucketProvider));
+    map.insert("scoop".into(), Box::new(ScoopProvider));
+    map.insert("choco".into(), Box::new(ChocoProvider));
     map.insert("apt".into(), Box::new(AptProvider));
     map.insert("dnf".into(), Box::new(DnfProvider));
     map.insert("flatpak".into(), Box::new(FlatpakProvider));
@@ -90,7 +84,10 @@ pub fn default_provider_registry(
     map.insert("dotfile".into(), Box::new(DotfileProvider::new(conflict)));
 
     // Phase 5: Reversible OS settings, services, /etc files & escape-hatch Tasks.
-    map.insert("os-registry".into(), Box::new(WindowsRegistryProvider));
+    map.insert(
+        "os-registry".into(),
+        Box::new(WindowsRegistryProvider::default()),
+    );
     map.insert("os-env".into(), Box::new(EnvVarProvider::default()));
     map.insert("os-path".into(), Box::new(PathEntryProvider::default()));
     map.insert("systemd".into(), Box::new(SystemdProvider));

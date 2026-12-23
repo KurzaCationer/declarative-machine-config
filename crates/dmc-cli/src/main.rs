@@ -92,11 +92,6 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = StatusFormat::Human)]
         format: StatusFormat,
     },
-    /// Manage the read-only background Drift monitor and OS login/timer scheduler.
-    Monitor {
-        #[command(subcommand)]
-        action: MonitorCommands,
-    },
     /// Pull local edits or untracked files/packages back into the State Repository.
     Capture {
         /// File path or `<provider>:<package>` identifier.
@@ -130,11 +125,13 @@ enum Commands {
     },
     /// Check Provider health, State Repo validity, elevation state, and Local State integrity.
     Doctor,
-    /// Run the native desktop Drift indicator tray icon.
+    /// Run the native desktop Drift indicator tray icon and manage background Drift checks.
     Tray {
         /// Print current tray state/tooltip/actions as JSON and exit without starting a GUI/D-Bus loop.
         #[arg(long)]
         once: bool,
+        #[command(subcommand)]
+        action: Option<TrayCommands>,
     },
     /// Print the resolved local State Repository path.
     RepoPath,
@@ -192,13 +189,13 @@ enum StatusFormat {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-enum MonitorTargetArg {
+enum TrayTargetArg {
     Linux,
     Windows,
 }
 
 #[derive(Debug, Subcommand)]
-enum MonitorCommands {
+enum TrayCommands {
     /// Run a strictly read-only drift check and persist cached SyncStatus JSON.
     Check {
         /// Skip running when checks are paused.
@@ -207,7 +204,7 @@ enum MonitorCommands {
         #[arg(long, value_enum, default_value_t = StatusFormat::Human)]
         format: StatusFormat,
     },
-    /// Show monitor pause state, configured interval, and last cached SyncStatus.
+    /// Show tray check pause state, configured interval, and last cached SyncStatus.
     Status {
         #[arg(long, value_enum, default_value_t = StatusFormat::Human)]
         format: StatusFormat,
@@ -216,28 +213,23 @@ enum MonitorCommands {
     Pause,
     /// Resume scheduled background drift checks.
     Resume,
-    /// Generate and register the OS login/timer scheduler (never elevated).
+    /// Register OS login autostart for `dmc tray` (never elevated; also installs systemd timer on Linux).
     Install {
         /// Check interval in minutes (defaults to configured interval or 15).
         #[arg(long)]
         interval_minutes: Option<u32>,
-        /// Also register `dmc tray` to start at login.
-        #[arg(long)]
-        with_tray: bool,
         /// Print what would be written/registered without modifying OS state.
         #[arg(long)]
         dry_run: bool,
     },
-    /// Remove the registered OS drift scheduler and generated files.
+    /// Remove the registered OS autostart entry and generated files.
     Uninstall,
-    /// Render scheduler configuration files for a target OS without installing.
+    /// Render autostart/scheduler configuration for a target OS without installing.
     Render {
         #[arg(long, value_enum)]
-        target: MonitorTargetArg,
+        target: TrayTargetArg,
         #[arg(long, default_value_t = monitor::DEFAULT_CHECK_INTERVAL_MINUTES)]
         interval_minutes: u32,
-        #[arg(long)]
-        with_tray: bool,
     },
 }
 
@@ -404,14 +396,6 @@ fn run() -> Result<()> {
             configured_machine.as_deref(),
             format,
         ),
-        Commands::Monitor { action } => cmd_monitor(
-            &runner,
-            &repo_dir,
-            &home_dir,
-            &state_dir,
-            configured_machine.as_deref(),
-            action,
-        ),
         Commands::Capture { target, profile } => {
             let machine_id = require_machine_id(configured_machine)?;
             let local_vars = load_local_vars(&state_dir.join("local.toml"))?;
@@ -459,17 +443,31 @@ fn run() -> Result<()> {
             &state_dir,
             configured_machine.as_deref(),
         ),
-        Commands::Tray { once } => {
-            let ctx = tray::TrayContext::from_paths(
-                &repo_dir,
-                &home_dir,
-                &state_dir,
-                configured_machine.as_deref(),
-            )?;
-            if once {
-                tray::print_once(&ctx, &runner)
+        Commands::Tray { once, action } => {
+            if once && action.is_some() {
+                bail!("--once cannot be combined with a tray subcommand");
+            }
+            if let Some(sub) = action {
+                cmd_tray_subcommand(
+                    &runner,
+                    &repo_dir,
+                    &home_dir,
+                    &state_dir,
+                    configured_machine.as_deref(),
+                    sub,
+                )
             } else {
-                tray::run_tray(ctx)
+                let ctx = tray::TrayContext::from_paths(
+                    &repo_dir,
+                    &home_dir,
+                    &state_dir,
+                    configured_machine.as_deref(),
+                )?;
+                if once {
+                    tray::print_once(&ctx, &runner)
+                } else {
+                    tray::run_tray(ctx)
+                }
             }
         }
         Commands::ElevatedWorker {
@@ -906,17 +904,17 @@ fn cmd_status(
     print_status(&status, format)
 }
 
-fn cmd_monitor(
+fn cmd_tray_subcommand(
     runner: &dyn CommandRunner,
     repo_dir: &Path,
     home_dir: &Path,
     state_dir: &Path,
     configured_machine: Option<&str>,
-    action: MonitorCommands,
+    action: TrayCommands,
 ) -> Result<()> {
     let cfg = LocalConfig::load(state_dir).unwrap_or_default();
     match action {
-        MonitorCommands::Check {
+        TrayCommands::Check {
             if_unpaused,
             format,
         } => match monitor::run_drift_check(
@@ -935,7 +933,7 @@ fn cmd_monitor(
                 Ok(())
             }
         },
-        MonitorCommands::Status { format } => {
+        TrayCommands::Status { format } => {
             let mstate = MonitorState::load(state_dir, cfg.check_interval_minutes)?;
             let cached = monitor::load_cached_status(state_dir);
             if matches!(format, StatusFormat::Json) {
@@ -950,35 +948,34 @@ fn cmd_monitor(
                 );
             } else {
                 println!(
-                    "monitor: {} (interval: {}m)",
+                    "tray checks: {} (interval: {}m)",
                     if mstate.paused { "paused" } else { "active" },
                     mstate.check_interval_minutes
                 );
                 if let Some(status) = cached {
                     print_status(&status, format)?;
                 } else {
-                    println!("last status: <none yet; run `dmc monitor check`>");
+                    println!("last status: <none yet; run `dmc tray check`>");
                 }
             }
             Ok(())
         }
-        MonitorCommands::Pause => {
+        TrayCommands::Pause => {
             let mut mstate = MonitorState::load(state_dir, cfg.check_interval_minutes)?;
             mstate.set_paused(true);
             mstate.save_atomic(state_dir)?;
             println!("paused background drift checks");
             Ok(())
         }
-        MonitorCommands::Resume => {
+        TrayCommands::Resume => {
             let mut mstate = MonitorState::load(state_dir, cfg.check_interval_minutes)?;
             mstate.set_paused(false);
             mstate.save_atomic(state_dir)?;
             println!("resumed background drift checks");
             Ok(())
         }
-        MonitorCommands::Install {
+        TrayCommands::Install {
             interval_minutes,
-            with_tray,
             dry_run,
         } => {
             let mstate = MonitorState::load(state_dir, cfg.check_interval_minutes)?;
@@ -989,7 +986,6 @@ fn cmd_monitor(
                 state_dir: Some(state_dir.to_path_buf()),
                 machine_id: configured_machine.map(str::to_string),
                 interval_minutes: interval,
-                with_tray,
             };
             let target = SchedulerTarget::host_default()?;
             let steps =
@@ -999,7 +995,7 @@ fn cmd_monitor(
             }
             Ok(())
         }
-        MonitorCommands::Uninstall => {
+        TrayCommands::Uninstall => {
             let target = SchedulerTarget::host_default()?;
             let steps = monitor::uninstall_scheduler(runner, home_dir, state_dir, target)?;
             for step in steps {
@@ -1007,10 +1003,9 @@ fn cmd_monitor(
             }
             Ok(())
         }
-        MonitorCommands::Render {
+        TrayCommands::Render {
             target,
             interval_minutes,
-            with_tray,
         } => {
             let spec = SchedulerSpec {
                 exe_path: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("dmc")),
@@ -1018,23 +1013,17 @@ fn cmd_monitor(
                 state_dir: Some(state_dir.to_path_buf()),
                 machine_id: configured_machine.map(str::to_string),
                 interval_minutes,
-                with_tray,
             };
             match target {
-                MonitorTargetArg::Linux => {
+                TrayTargetArg::Linux => {
                     let files = monitor::render_linux_scheduler(&spec)?;
                     println!("# {SYSTEMD_SERVICE}\n{}", files.service);
                     println!("# {SYSTEMD_TIMER}\n{}", files.timer);
-                    if let Some(desktop) = files.tray_desktop {
-                        println!("# {XDG_AUTOSTART}\n{desktop}");
-                    }
+                    println!("# {XDG_AUTOSTART}\n{}", files.tray_desktop);
                 }
-                MonitorTargetArg::Windows => {
-                    let files = monitor::render_windows_scheduler(&spec)?;
-                    println!("# dmc-drift-check.xml\n{}", files.check_task_xml);
-                    if let Some(tray_xml) = files.tray_task_xml {
-                        println!("# dmc-tray.xml\n{tray_xml}");
-                    }
+                TrayTargetArg::Windows => {
+                    let win = monitor::render_windows_autostart(&spec)?;
+                    print!("# {}\n{}", win.shortcut_name, win.format_display());
                 }
             }
             Ok(())
@@ -1275,8 +1264,26 @@ fn cmd_doctor(
         },
         pass_health.detail
     );
+    let mut declared_providers = std::collections::BTreeSet::new();
+    if let Some(machine_id) = configured_machine
+        && repo_dir.exists()
+    {
+        let local_vars = load_local_vars(&state_dir.join("local.toml")).unwrap_or_default();
+        if let Ok(resolved) = resolve_machine_from_repo(repo_dir, machine_id, None, &local_vars) {
+            for res in &resolved.resources {
+                declared_providers.insert(res.provider().to_string());
+            }
+        }
+    }
     let providers = default_provider_registry(None, None);
     for provider in providers.values() {
+        let pid = provider.id();
+        if matches!(pid, "scoop" | "scoop-bucket" | "choco") {
+            let bin = if pid == "choco" { "choco" } else { "scoop" };
+            if runner.which(bin).is_none() && !declared_providers.contains(pid) {
+                continue;
+            }
+        }
         let h = provider.health_check(&ctx);
         println!(
             "provider {}: {} ({})",

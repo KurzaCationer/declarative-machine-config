@@ -21,8 +21,9 @@ pub const DEFAULT_CHECK_INTERVAL_MINUTES: u32 = 15;
 pub const SYSTEMD_SERVICE_NAME: &str = "dmc-drift-check.service";
 pub const SYSTEMD_TIMER_NAME: &str = "dmc-drift-check.timer";
 pub const XDG_AUTOSTART_NAME: &str = "dmc-tray.desktop";
-pub const WINDOWS_CHECK_TASK_NAME: &str = "dmc-drift-check";
-pub const WINDOWS_TRAY_TASK_NAME: &str = "dmc-tray";
+pub const WINDOWS_SHORTCUT_NAME: &str = "dmc-tray.lnk";
+const WINDOWS_SHOW_MIN_NO_ACTIVE: i32 = 7;
+const LEGACY_WINDOWS_SCHEDULER_XMLS: [&str; 2] = ["dmc-drift-check.xml", "dmc-tray.xml"];
 
 /// Persistent local state for the read-only background drift monitor (`<state_dir>/monitor.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,13 +267,13 @@ impl SchedulerTarget {
             Ok(Self::Linux)
         } else {
             bail!(
-                "automatic drift scheduler installation is only supported on Arch/Linux (systemd --user) and Windows 11 (Task Scheduler)"
+                "automatic tray autostart installation is only supported on Arch/Linux (systemd --user + XDG autostart) and Windows 11 (Startup shortcut)"
             )
         }
     }
 }
 
-/// Parameters controlling generated login/timer scheduler artifacts.
+/// Parameters controlling generated login/timer autostart artifacts.
 #[derive(Debug, Clone)]
 pub struct SchedulerSpec {
     pub exe_path: PathBuf,
@@ -280,7 +281,6 @@ pub struct SchedulerSpec {
     pub state_dir: Option<PathBuf>,
     pub machine_id: Option<String>,
     pub interval_minutes: u32,
-    pub with_tray: bool,
 }
 
 impl SchedulerSpec {
@@ -313,13 +313,331 @@ impl SchedulerSpec {
 pub struct LinuxSchedulerFiles {
     pub service: String,
     pub timer: String,
-    pub tray_desktop: Option<String>,
+    pub tray_desktop: String,
 }
 
+/// Rendered Windows Startup-folder shortcut specification (no Task Scheduler or `schtasks.exe`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WindowsSchedulerFiles {
-    pub check_task_xml: String,
-    pub tray_task_xml: Option<String>,
+pub struct WindowsAutostartSpec {
+    pub shortcut_name: &'static str,
+    pub target_exe: PathBuf,
+    pub arguments: String,
+    pub working_dir: Option<PathBuf>,
+    pub description: String,
+    pub interval_minutes: u32,
+    pub show_cmd: i32,
+}
+
+impl WindowsAutostartSpec {
+    pub fn format_display(&self) -> String {
+        let work_dir = self
+            .working_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<none>".to_string());
+        format!(
+            "shortcut: %APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{}\n\
+target: {}\n\
+arguments: {}\n\
+working_dir: {}\n\
+show_cmd: SW_SHOWMINNOACTIVE ({})\n\
+interval_minutes: {}\n\
+description: {}\n",
+            self.shortcut_name,
+            self.target_exe.display(),
+            self.arguments,
+            work_dir,
+            self.show_cmd,
+            self.interval_minutes,
+            self.description
+        )
+    }
+}
+
+/// Platform seam for managing the Windows Startup-folder `.lnk` shortcut via COM `IShellLinkW`.
+pub trait WindowsStartupBackend {
+    fn shortcut_path(&self) -> Result<PathBuf>;
+    fn create_shortcut(&self, path: &Path, spec: &WindowsAutostartSpec) -> Result<()>;
+    fn remove_shortcut(&self, path: &Path) -> Result<bool>;
+}
+
+#[cfg(windows)]
+mod win_startup {
+    use std::ffi::{OsStr, c_void};
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+    use std::ptr;
+
+    use anyhow::{Context, Result, bail};
+    use windows_sys::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows_sys::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree, CoUninitialize,
+    };
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Startup, SHGetKnownFolderPath, ShellLink};
+    use windows_sys::core::{GUID, HRESULT, PCWSTR, PWSTR};
+
+    use super::{WINDOWS_SHORTCUT_NAME, WindowsAutostartSpec, WindowsStartupBackend};
+
+    const IID_ISHELL_LINK_W: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
+    const IID_IPERSIST_FILE: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
+
+    #[repr(C)]
+    struct IShellLinkWVtbl {
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        get_path: usize,
+        get_id_list: usize,
+        set_id_list: usize,
+        get_description: usize,
+        set_description: unsafe extern "system" fn(*mut c_void, PCWSTR) -> HRESULT,
+        get_working_directory: usize,
+        set_working_directory: unsafe extern "system" fn(*mut c_void, PCWSTR) -> HRESULT,
+        get_arguments: usize,
+        set_arguments: unsafe extern "system" fn(*mut c_void, PCWSTR) -> HRESULT,
+        get_hotkey: usize,
+        set_hotkey: usize,
+        get_show_cmd: usize,
+        set_show_cmd: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT,
+        get_icon_location: usize,
+        set_icon_location: usize,
+        set_relative_path: usize,
+        resolve: usize,
+        set_path: unsafe extern "system" fn(*mut c_void, PCWSTR) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct IShellLinkWObj {
+        lp_vtbl: *const IShellLinkWVtbl,
+    }
+
+    #[repr(C)]
+    struct IPersistFileVtbl {
+        query_interface: usize,
+        add_ref: usize,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        get_class_id: usize,
+        is_dirty: usize,
+        load: usize,
+        save: unsafe extern "system" fn(*mut c_void, PCWSTR, i32) -> HRESULT,
+        save_completed: usize,
+        get_cur_file: usize,
+    }
+
+    #[repr(C)]
+    struct IPersistFileObj {
+        lp_vtbl: *const IPersistFileVtbl,
+    }
+
+    struct CoGuard {
+        should_uninit: bool,
+    }
+
+    impl CoGuard {
+        fn init() -> Result<Self> {
+            let hr = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+            if hr == S_OK || hr == S_FALSE {
+                Ok(Self {
+                    should_uninit: true,
+                })
+            } else if hr == RPC_E_CHANGED_MODE {
+                Ok(Self {
+                    should_uninit: false,
+                })
+            } else {
+                bail!("CoInitializeEx failed (HRESULT 0x{:08x})", hr as u32);
+            }
+        }
+    }
+
+    impl Drop for CoGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    struct CoTaskStr(PWSTR);
+    impl Drop for CoTaskStr {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CoTaskMemFree(self.0.cast());
+                }
+            }
+        }
+    }
+
+    struct ShellLinkGuard(*mut IShellLinkWObj);
+    impl Drop for ShellLinkGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    ((*(*self.0).lp_vtbl).release)(self.0.cast());
+                }
+            }
+        }
+    }
+
+    struct PersistFileGuard(*mut IPersistFileObj);
+    impl Drop for PersistFileGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    ((*(*self.0).lp_vtbl).release)(self.0.cast());
+                }
+            }
+        }
+    }
+
+    fn to_wide(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn check_hr(hr: HRESULT, context: &str) -> Result<()> {
+        if hr < 0 {
+            bail!("{context} failed (HRESULT 0x{:08x})", hr as u32);
+        }
+        Ok(())
+    }
+
+    #[derive(Debug, Default)]
+    pub struct NativeWindowsStartup;
+
+    impl WindowsStartupBackend for NativeWindowsStartup {
+        fn shortcut_path(&self) -> Result<PathBuf> {
+            let mut raw_path: PWSTR = ptr::null_mut();
+            let hr = unsafe {
+                SHGetKnownFolderPath(&FOLDERID_Startup, 0, ptr::null_mut(), &mut raw_path)
+            };
+            check_hr(hr, "SHGetKnownFolderPath(FOLDERID_Startup)")?;
+            let _guard = CoTaskStr(raw_path);
+            let mut len = 0usize;
+            unsafe {
+                while *raw_path.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(raw_path, len);
+                Ok(PathBuf::from(String::from_utf16_lossy(slice)).join(WINDOWS_SHORTCUT_NAME))
+            }
+        }
+
+        fn create_shortcut(&self, path: &Path, spec: &WindowsAutostartSpec) -> Result<()> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("failed to create {}", parent.display()))?;
+            }
+            let _co = CoGuard::init()?;
+
+            let mut link_raw: *mut c_void = ptr::null_mut();
+            let hr = unsafe {
+                CoCreateInstance(
+                    &ShellLink,
+                    ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    &IID_ISHELL_LINK_W,
+                    &mut link_raw,
+                )
+            };
+            check_hr(hr, "CoCreateInstance(CLSID_ShellLink)")?;
+            let link = ShellLinkGuard(link_raw.cast());
+
+            let target_w = to_wide(spec.target_exe.as_os_str());
+            let args_w = to_wide(OsStr::new(&spec.arguments));
+            let desc_w = to_wide(OsStr::new(&spec.description));
+
+            unsafe {
+                let vtbl = &*(*link.0).lp_vtbl;
+                check_hr(
+                    (vtbl.set_path)(link.0.cast(), target_w.as_ptr()),
+                    "IShellLinkW::SetPath",
+                )?;
+                check_hr(
+                    (vtbl.set_arguments)(link.0.cast(), args_w.as_ptr()),
+                    "IShellLinkW::SetArguments",
+                )?;
+                check_hr(
+                    (vtbl.set_description)(link.0.cast(), desc_w.as_ptr()),
+                    "IShellLinkW::SetDescription",
+                )?;
+                if let Some(work_dir) = &spec.working_dir {
+                    let wd_w = to_wide(work_dir.as_os_str());
+                    check_hr(
+                        (vtbl.set_working_directory)(link.0.cast(), wd_w.as_ptr()),
+                        "IShellLinkW::SetWorkingDirectory",
+                    )?;
+                }
+                check_hr(
+                    (vtbl.set_show_cmd)(link.0.cast(), spec.show_cmd),
+                    "IShellLinkW::SetShowCmd",
+                )?;
+
+                let mut pf_raw: *mut c_void = ptr::null_mut();
+                check_hr(
+                    (vtbl.query_interface)(link.0.cast(), &IID_IPERSIST_FILE, &mut pf_raw),
+                    "IShellLinkW::QueryInterface(IPersistFile)",
+                )?;
+                let pf = PersistFileGuard(pf_raw.cast());
+                let path_w = to_wide(path.as_os_str());
+                check_hr(
+                    ((*(*pf.0).lp_vtbl).save)(pf.0.cast(), path_w.as_ptr(), 1),
+                    "IPersistFile::Save",
+                )?;
+            }
+            Ok(())
+        }
+
+        fn remove_shortcut(&self, path: &Path) -> Result<bool> {
+            if !path.exists() {
+                return Ok(false);
+            }
+            std::fs::remove_file(path)
+                .with_context(|| format!("failed to remove {}", path.display()))?;
+            Ok(true)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod win_startup {
+    use std::path::{Path, PathBuf};
+
+    use anyhow::{Result, bail};
+
+    use super::{WINDOWS_SHORTCUT_NAME, WindowsAutostartSpec, WindowsStartupBackend};
+
+    #[derive(Debug, Default)]
+    pub struct UnavailableWindowsStartup;
+
+    impl WindowsStartupBackend for UnavailableWindowsStartup {
+        fn shortcut_path(&self) -> Result<PathBuf> {
+            Ok(PathBuf::from(WINDOWS_SHORTCUT_NAME))
+        }
+
+        fn create_shortcut(&self, _path: &Path, _spec: &WindowsAutostartSpec) -> Result<()> {
+            bail!("Windows Startup shortcut installation is only available on Windows")
+        }
+
+        fn remove_shortcut(&self, _path: &Path) -> Result<bool> {
+            bail!("Windows Startup shortcut removal is only available on Windows")
+        }
+    }
+}
+
+pub fn default_windows_startup() -> Box<dyn WindowsStartupBackend> {
+    #[cfg(windows)]
+    {
+        Box::new(win_startup::NativeWindowsStartup)
+    }
+    #[cfg(not(windows))]
+    {
+        Box::new(win_startup::UnavailableWindowsStartup)
+    }
 }
 
 /// Quote a single argument for systemd `ExecStart=` (escaping `\`, `"`, and `%`).
@@ -348,14 +666,6 @@ fn desktop_exec_quote(arg: &str) -> String {
     } else {
         escaped
     }
-}
-
-fn xml_escape(raw: &str) -> String {
-    raw.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
 }
 
 fn quote_win_arg(arg: &str) -> String {
@@ -395,7 +705,7 @@ pub fn render_linux_scheduler(spec: &SchedulerSpec) -> Result<LinuxSchedulerFile
     let mut check_cmd = vec![spec.exe_path.to_string_lossy().into_owned()];
     check_cmd.extend(spec.common_args());
     check_cmd.extend([
-        "monitor".to_string(),
+        "tray".to_string(),
         "check".to_string(),
         "--if-unpaused".to_string(),
     ]);
@@ -429,27 +739,23 @@ WantedBy=timers.target\n",
         spec.interval_minutes
     );
 
-    let tray_desktop = if spec.with_tray {
-        let mut tray_cmd = vec![spec.exe_path.to_string_lossy().into_owned()];
-        tray_cmd.extend(spec.common_args());
-        tray_cmd.push("tray".to_string());
-        let exec = tray_cmd
-            .iter()
-            .map(|a| desktop_exec_quote(a))
-            .collect::<Vec<_>>()
-            .join(" ");
-        Some(format!(
-            "[Desktop Entry]\n\
+    let mut tray_cmd = vec![spec.exe_path.to_string_lossy().into_owned()];
+    tray_cmd.extend(spec.common_args());
+    tray_cmd.push("tray".to_string());
+    let exec = tray_cmd
+        .iter()
+        .map(|a| desktop_exec_quote(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let tray_desktop = format!(
+        "[Desktop Entry]\n\
 Type=Application\n\
 Name=dmc Drift Indicator\n\
 Comment=Read-only Declarative Machine Config drift tray icon\n\
 Exec={exec}\n\
 Terminal=false\n\
 X-GNOME-Autostart-enabled=true\n"
-        ))
-    } else {
-        None
-    };
+    );
 
     Ok(LinuxSchedulerFiles {
         service,
@@ -458,129 +764,30 @@ X-GNOME-Autostart-enabled=true\n"
     })
 }
 
-pub fn render_windows_scheduler(spec: &SchedulerSpec) -> Result<WindowsSchedulerFiles> {
+pub fn render_windows_autostart(spec: &SchedulerSpec) -> Result<WindowsAutostartSpec> {
     spec.validate()?;
-    let mut check_args = spec.common_args();
-    check_args.extend([
-        "monitor".to_string(),
-        "check".to_string(),
-        "--if-unpaused".to_string(),
-    ]);
-    let check_args_str = check_args
+    let mut tray_args = spec.common_args();
+    tray_args.push("tray".to_string());
+    let arguments = tray_args
         .iter()
         .map(|a| quote_win_arg(a))
         .collect::<Vec<_>>()
         .join(" ");
+    let working_dir = spec
+        .exe_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf);
 
-    let exe_xml = xml_escape(&spec.exe_path.to_string_lossy());
-    let check_args_xml = xml_escape(&check_args_str);
-
-    let check_task_xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo>
-    <Description>dmc read-only drift check (non-interactive, no elevation)</Description>
-  </RegistrationInfo>
-  <Triggers>
-    <LogonTrigger>
-      <Enabled>true</Enabled>
-    </LogonTrigger>
-    <TimeTrigger>
-      <Repetition>
-        <Interval>PT{}M</Interval>
-        <StopAtDurationEnd>false</StopAtDurationEnd>
-      </Repetition>
-      <StartBoundary>2026-01-01T00:00:00</StartBoundary>
-      <Enabled>true</Enabled>
-    </TimeTrigger>
-  </Triggers>
-  <Principals>
-    <Principal id="Author">
-      <RunLevel>LeastPrivilege</RunLevel>
-    </Principal>
-  </Principals>
-  <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <StartWhenAvailable>true</StartWhenAvailable>
-    <Hidden>true</Hidden>
-    <Enabled>true</Enabled>
-  </Settings>
-  <Actions Context="Author">
-    <Exec>
-      <Command>{exe_xml}</Command>
-      <Arguments>{check_args_xml}</Arguments>
-    </Exec>
-  </Actions>
-</Task>
-"#,
-        spec.interval_minutes
-    );
-
-    let tray_task_xml = if spec.with_tray {
-        let mut tray_args = spec.common_args();
-        tray_args.push("tray".to_string());
-        let tray_args_str = tray_args
-            .iter()
-            .map(|a| quote_win_arg(a))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let tray_args_xml = xml_escape(&tray_args_str);
-        Some(format!(
-            r#"<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo>
-    <Description>dmc read-only drift indicator tray icon</Description>
-  </RegistrationInfo>
-  <Triggers>
-    <LogonTrigger>
-      <Enabled>true</Enabled>
-    </LogonTrigger>
-  </Triggers>
-  <Principals>
-    <Principal id="Author">
-      <RunLevel>LeastPrivilege</RunLevel>
-    </Principal>
-  </Principals>
-  <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <Hidden>true</Hidden>
-    <Enabled>true</Enabled>
-  </Settings>
-  <Actions Context="Author">
-    <Exec>
-      <Command>{exe_xml}</Command>
-      <Arguments>{tray_args_xml}</Arguments>
-    </Exec>
-  </Actions>
-</Task>
-"#
-        ))
-    } else {
-        None
-    };
-
-    Ok(WindowsSchedulerFiles {
-        check_task_xml,
-        tray_task_xml,
+    Ok(WindowsAutostartSpec {
+        shortcut_name: WINDOWS_SHORTCUT_NAME,
+        target_exe: spec.exe_path.clone(),
+        arguments,
+        working_dir,
+        description: "dmc read-only drift indicator tray icon".to_string(),
+        interval_minutes: spec.interval_minutes,
+        show_cmd: WINDOWS_SHOW_MIN_NO_ACTIVE,
     })
-}
-
-fn write_utf16le_bom(path: &Path, content: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-    let mut bytes = Vec::with_capacity(2 + content.len() * 2);
-    bytes.extend_from_slice(&[0xFF, 0xFE]);
-    for unit in content.encode_utf16() {
-        bytes.extend_from_slice(&unit.to_le_bytes());
-    }
-    std::fs::write(path, bytes).with_context(|| format!("failed to write {}", path.display()))?;
-    Ok(())
 }
 
 pub fn install_scheduler(
@@ -589,6 +796,27 @@ pub fn install_scheduler(
     state_dir: &Path,
     target: SchedulerTarget,
     spec: &SchedulerSpec,
+    dry_run: bool,
+) -> Result<Vec<String>> {
+    let win_startup = default_windows_startup();
+    install_scheduler_with_backend(
+        runner,
+        home_dir,
+        state_dir,
+        target,
+        spec,
+        win_startup.as_ref(),
+        dry_run,
+    )
+}
+
+pub fn install_scheduler_with_backend(
+    runner: &dyn CommandRunner,
+    home_dir: &Path,
+    state_dir: &Path,
+    target: SchedulerTarget,
+    spec: &SchedulerSpec,
+    win_startup: &dyn WindowsStartupBackend,
     dry_run: bool,
 ) -> Result<Vec<String>> {
     spec.validate()?;
@@ -608,9 +836,7 @@ pub fn install_scheduler(
             if dry_run {
                 actions.push(format!("would write {}", service_path.display()));
                 actions.push(format!("would write {}", timer_path.display()));
-                if files.tray_desktop.is_some() {
-                    actions.push(format!("would write {}", autostart_path.display()));
-                }
+                actions.push(format!("would write {}", autostart_path.display()));
                 actions.push(format!(
                     "would run systemctl --user daemon-reload && enable --now {SYSTEMD_TIMER_NAME}"
                 ));
@@ -623,13 +849,11 @@ pub fn install_scheduler(
             actions.push(format!("wrote {}", service_path.display()));
             actions.push(format!("wrote {}", timer_path.display()));
 
-            if let Some(desktop) = files.tray_desktop {
-                if let Some(parent) = autostart_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(&autostart_path, desktop)?;
-                actions.push(format!("wrote {}", autostart_path.display()));
+            if let Some(parent) = autostart_path.parent() {
+                std::fs::create_dir_all(parent)?;
             }
+            std::fs::write(&autostart_path, &files.tray_desktop)?;
+            actions.push(format!("wrote {}", autostart_path.display()));
 
             let reload = runner.run(&CommandSpec::new("systemctl", ["--user", "daemon-reload"]))?;
             if !reload.success() {
@@ -651,70 +875,27 @@ pub fn install_scheduler(
             actions.push(format!("enabled {SYSTEMD_TIMER_NAME}"));
         }
         SchedulerTarget::Windows => {
-            let files = render_windows_scheduler(spec)?;
-            let sched_dir = state_dir.join("scheduler");
-            let check_xml_path = sched_dir.join("dmc-drift-check.xml");
-            let tray_xml_path = sched_dir.join("dmc-tray.xml");
+            let win_spec = render_windows_autostart(spec)?;
+            let shortcut_path = win_startup.shortcut_path()?;
 
             if dry_run {
-                actions.push(format!("would write {}", check_xml_path.display()));
                 actions.push(format!(
-                    "would register Windows scheduled task '{WINDOWS_CHECK_TASK_NAME}'"
+                    "would create Startup shortcut {}",
+                    shortcut_path.display()
                 ));
-                if files.tray_task_xml.is_some() {
-                    actions.push(format!("would write {}", tray_xml_path.display()));
-                    actions.push(format!(
-                        "would register Windows scheduled task '{WINDOWS_TRAY_TASK_NAME}'"
-                    ));
-                }
+                actions.push(format!(
+                    "would configure check interval: {}m",
+                    spec.interval_minutes
+                ));
                 return Ok(actions);
             }
 
-            write_utf16le_bom(&check_xml_path, &files.check_task_xml)?;
-            actions.push(format!("wrote {}", check_xml_path.display()));
-            let check_xml_str = check_xml_path.to_string_lossy().into_owned();
-            let reg = runner.run(&CommandSpec::new(
-                "schtasks",
-                [
-                    "/Create",
-                    "/TN",
-                    WINDOWS_CHECK_TASK_NAME,
-                    "/XML",
-                    &check_xml_str,
-                    "/F",
-                ],
-            ))?;
-            if !reg.success() {
-                bail!(
-                    "schtasks failed to register {WINDOWS_CHECK_TASK_NAME}: {}",
-                    reg.stderr.trim()
-                );
-            }
-            actions.push(format!("registered task '{WINDOWS_CHECK_TASK_NAME}'"));
-
-            if let Some(tray_xml) = files.tray_task_xml {
-                write_utf16le_bom(&tray_xml_path, &tray_xml)?;
-                actions.push(format!("wrote {}", tray_xml_path.display()));
-                let tray_xml_str = tray_xml_path.to_string_lossy().into_owned();
-                let reg_tray = runner.run(&CommandSpec::new(
-                    "schtasks",
-                    [
-                        "/Create",
-                        "/TN",
-                        WINDOWS_TRAY_TASK_NAME,
-                        "/XML",
-                        &tray_xml_str,
-                        "/F",
-                    ],
-                ))?;
-                if !reg_tray.success() {
-                    bail!(
-                        "schtasks failed to register {WINDOWS_TRAY_TASK_NAME}: {}",
-                        reg_tray.stderr.trim()
-                    );
-                }
-                actions.push(format!("registered task '{WINDOWS_TRAY_TASK_NAME}'"));
-            }
+            win_startup.create_shortcut(&shortcut_path, &win_spec)?;
+            actions.push(format!(
+                "created Startup shortcut {}",
+                shortcut_path.display()
+            ));
+            actions.push("Run 'dmc tray' to start it now, or sign out and back in.".to_string());
         }
     }
 
@@ -734,6 +915,17 @@ pub fn uninstall_scheduler(
     home_dir: &Path,
     state_dir: &Path,
     target: SchedulerTarget,
+) -> Result<Vec<String>> {
+    let win_startup = default_windows_startup();
+    uninstall_scheduler_with_backend(runner, home_dir, state_dir, target, win_startup.as_ref())
+}
+
+pub fn uninstall_scheduler_with_backend(
+    runner: &dyn CommandRunner,
+    home_dir: &Path,
+    state_dir: &Path,
+    target: SchedulerTarget,
+    win_startup: &dyn WindowsStartupBackend,
 ) -> Result<Vec<String>> {
     let mut actions = Vec::new();
     match target {
@@ -760,20 +952,39 @@ pub fn uninstall_scheduler(
             actions.push(format!("disabled {SYSTEMD_TIMER_NAME}"));
         }
         SchedulerTarget::Windows => {
-            for task in [WINDOWS_CHECK_TASK_NAME, WINDOWS_TRAY_TASK_NAME] {
-                let _ = runner.run(&CommandSpec::new(
-                    "schtasks",
-                    ["/Delete", "/TN", task, "/F"],
+            let shortcut_path = win_startup.shortcut_path()?;
+            if win_startup.remove_shortcut(&shortcut_path)? {
+                actions.push(format!(
+                    "removed Startup shortcut {}",
+                    shortcut_path.display()
                 ));
-                actions.push(format!("deleted task '{task}'"));
+            } else {
+                actions.push(format!(
+                    "Startup shortcut {} not present",
+                    shortcut_path.display()
+                ));
             }
+
             let sched_dir = state_dir.join("scheduler");
-            for name in ["dmc-drift-check.xml", "dmc-tray.xml"] {
+            let mut removed_legacy = false;
+            for name in LEGACY_WINDOWS_SCHEDULER_XMLS {
                 let path = sched_dir.join(name);
                 if path.exists() {
                     std::fs::remove_file(&path)?;
-                    actions.push(format!("removed {}", path.display()));
+                    actions.push(format!("removed legacy {}", path.display()));
+                    removed_legacy = true;
                 }
+            }
+            if sched_dir.is_dir()
+                && std::fs::read_dir(&sched_dir).is_ok_and(|mut it| it.next().is_none())
+            {
+                let _ = std::fs::remove_dir(&sched_dir);
+            }
+            if removed_legacy {
+                actions.push(
+                    "note: legacy Task Scheduler XML file(s) were removed; remove any old 'dmc-drift-check' or 'dmc-tray' tasks manually in Task Scheduler (taskschd.msc) if present."
+                        .to_string(),
+                );
             }
         }
     }
@@ -788,6 +999,32 @@ mod tests {
 
     use super::*;
 
+    struct FakeWindowsStartup {
+        path: PathBuf,
+    }
+
+    impl WindowsStartupBackend for FakeWindowsStartup {
+        fn shortcut_path(&self) -> Result<PathBuf> {
+            Ok(self.path.clone())
+        }
+
+        fn create_shortcut(&self, path: &Path, spec: &WindowsAutostartSpec) -> Result<()> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, spec.format_display())?;
+            Ok(())
+        }
+
+        fn remove_shortcut(&self, path: &Path) -> Result<bool> {
+            if !path.exists() {
+                return Ok(false);
+            }
+            std::fs::remove_file(path)?;
+            Ok(true)
+        }
+    }
+
     #[test]
     fn renders_linux_systemd_and_desktop_with_safe_quoting() {
         let spec = SchedulerSpec {
@@ -796,17 +1033,16 @@ mod tests {
             state_dir: Some(PathBuf::from("/home/alice/.local/share/dmc")),
             machine_id: Some("arch-100%".into()),
             interval_minutes: 20,
-            with_tray: true,
         };
         let files = render_linux_scheduler(&spec).unwrap();
         assert!(files.service.contains("Type=oneshot"));
         assert!(files.service.contains("\"/home/alice/my tools/dmc\""));
         assert!(files.service.contains("arch-100%%"));
-        assert!(files.service.contains("monitor check --if-unpaused"));
+        assert!(files.service.contains("tray check --if-unpaused"));
         assert!(files.timer.contains("OnBootSec=1m"));
         assert!(files.timer.contains("OnUnitActiveSec=20min"));
         assert!(files.timer.contains("Persistent=true"));
-        let desktop = files.tray_desktop.unwrap();
+        let desktop = files.tray_desktop;
         assert!(desktop.contains("[Desktop Entry]"));
         assert!(desktop.contains("Exec=\"/home/alice/my tools/dmc\""));
         assert!(desktop.contains("arch-100%%"));
@@ -814,29 +1050,24 @@ mod tests {
     }
 
     #[test]
-    fn renders_windows_task_xml_least_privilege_with_escaping() {
+    fn renders_windows_startup_shortcut_spec_without_task_scheduler() {
         let spec = SchedulerSpec {
             exe_path: PathBuf::from(r"C:\Program Files\dmc & tools\dmc.exe"),
             repo_dir: Some(PathBuf::from(r"C:\Users\Alice\.dmc\repo")),
             state_dir: None,
             machine_id: Some("win-11".into()),
             interval_minutes: 15,
-            with_tray: true,
         };
-        let files = render_windows_scheduler(&spec).unwrap();
-        assert!(files.check_task_xml.contains("<LogonTrigger>"));
-        assert!(files.check_task_xml.contains("<Interval>PT15M</Interval>"));
-        assert!(
-            files
-                .check_task_xml
-                .contains("<RunLevel>LeastPrivilege</RunLevel>")
-        );
-        assert!(files.check_task_xml.contains("dmc &amp; tools\\dmc.exe"));
-        assert!(files.check_task_xml.contains("monitor check --if-unpaused"));
-        let tray_xml = files.tray_task_xml.unwrap();
-        assert!(tray_xml.contains("<LogonTrigger>"));
-        assert!(tray_xml.contains("tray"));
-        assert!(tray_xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+        let win = render_windows_autostart(&spec).unwrap();
+        assert_eq!(win.shortcut_name, WINDOWS_SHORTCUT_NAME);
+        assert_eq!(win.show_cmd, WINDOWS_SHOW_MIN_NO_ACTIVE);
+        assert_eq!(win.interval_minutes, 15);
+        assert!(win.arguments.ends_with("tray"));
+        assert!(!win.arguments.contains("schtasks"));
+        let rendered = win.format_display();
+        assert!(rendered.contains("dmc-tray.lnk"));
+        assert!(rendered.contains("SW_SHOWMINNOACTIVE"));
+        assert!(!rendered.contains("LogonTrigger"));
     }
 
     #[test]
@@ -881,7 +1112,6 @@ mod tests {
             state_dir: Some(state.clone()),
             machine_id: Some("m1".into()),
             interval_minutes: 10,
-            with_tray: true,
         };
         install_scheduler(&runner, &home, &state, SchedulerTarget::Linux, &spec, false).unwrap();
         assert!(
@@ -910,54 +1140,87 @@ mod tests {
     }
 
     #[test]
-    fn install_and_uninstall_windows_scheduler_via_command_runner() {
+    fn install_and_uninstall_windows_startup_shortcut_without_schtasks() {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path().join("home");
         let state = tmp.path().join("state");
+        let shortcut = tmp.path().join("Startup").join(WINDOWS_SHORTCUT_NAME);
+        let startup = FakeWindowsStartup {
+            path: shortcut.clone(),
+        };
         let runner = FakeCommandRunner::new();
-        let check_xml = state.join("scheduler").join("dmc-drift-check.xml");
-        let tray_xml = state.join("scheduler").join("dmc-tray.xml");
-        runner.stub_exact(
-            format!(
-                "schtasks /Create /TN dmc-drift-check /XML {} /F",
-                check_xml.display()
-            ),
-            CommandOutput::ok(""),
-        );
-        runner.stub_exact(
-            format!(
-                "schtasks /Create /TN dmc-tray /XML {} /F",
-                tray_xml.display()
-            ),
-            CommandOutput::ok(""),
-        );
-        runner.stub_exact(
-            "schtasks /Delete /TN dmc-drift-check /F",
-            CommandOutput::ok(""),
-        );
-        runner.stub_exact("schtasks /Delete /TN dmc-tray /F", CommandOutput::ok(""));
 
         let spec = SchedulerSpec {
             exe_path: PathBuf::from(r"C:\bin\dmc.exe"),
             repo_dir: None,
             state_dir: Some(state.clone()),
             machine_id: None,
-            interval_minutes: 15,
-            with_tray: true,
+            interval_minutes: 25,
         };
-        install_scheduler(
+        let actions = install_scheduler_with_backend(
             &runner,
             &home,
             &state,
             SchedulerTarget::Windows,
             &spec,
+            &startup,
             false,
         )
         .unwrap();
-        let bytes = std::fs::read(&check_xml).unwrap();
-        assert!(bytes.starts_with(&[0xFF, 0xFE]), "must write UTF-16LE BOM");
-        uninstall_scheduler(&runner, &home, &state, SchedulerTarget::Windows).unwrap();
-        assert!(!check_xml.exists());
-        assert!(!tray_xml.exists());
+        assert!(shortcut.is_file());
+        assert!(actions.iter().any(|a| a.contains("dmc tray")));
+        assert_eq!(
+            MonitorState::load(&state, None)
+                .unwrap()
+                .check_interval_minutes,
+            25
+        );
+        assert!(runner.recorded().is_empty(), "must never invoke schtasks");
+
+        // Simulate legacy Task Scheduler XML left behind from earlier version.
+        let sched_dir = state.join("scheduler");
+        std::fs::create_dir_all(&sched_dir).unwrap();
+        let legacy_xml = sched_dir.join("dmc-drift-check.xml");
+        std::fs::write(&legacy_xml, b"legacy").unwrap();
+
+        let rm_actions = uninstall_scheduler_with_backend(
+            &runner,
+            &home,
+            &state,
+            SchedulerTarget::Windows,
+            &startup,
+        )
+        .unwrap();
+        assert!(!shortcut.exists());
+        assert!(!legacy_xml.exists());
+        assert!(
+            rm_actions.iter().any(|a| a.contains("taskschd.msc")),
+            "should print cleanup hint when legacy XML existed"
+        );
+        assert!(runner.recorded().is_empty(), "must never invoke schtasks");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn creates_and_removes_real_windows_shortcut_in_tempdir() {
+        let tmp = TempDir::new().unwrap();
+        let shortcut = tmp.path().join(WINDOWS_SHORTCUT_NAME);
+        let spec = SchedulerSpec {
+            exe_path: PathBuf::from(r"C:\Windows\System32\cmd.exe"),
+            repo_dir: Some(PathBuf::from(r"C:\Users\Alice\.dmc\repo")),
+            state_dir: Some(PathBuf::from(r"C:\Users\Alice\AppData\Local\dmc")),
+            machine_id: Some("win-test".into()),
+            interval_minutes: 15,
+        };
+        let win_spec = render_windows_autostart(&spec).unwrap();
+        let backend = default_windows_startup();
+        backend.create_shortcut(&shortcut, &win_spec).unwrap();
+        assert!(shortcut.is_file());
+        let bytes = std::fs::read(&shortcut).unwrap();
+        // Standard Windows Shell Link binary header magic: 0x0000004C (`L\0\0\0`).
+        assert!(bytes.len() > 76 && bytes[..4] == [0x4C, 0x00, 0x00, 0x00]);
+        assert!(backend.remove_shortcut(&shortcut).unwrap());
+        assert!(!shortcut.exists());
+        assert!(!backend.remove_shortcut(&shortcut).unwrap());
     }
 }

@@ -84,19 +84,21 @@ command = "echo fired>>\"$($hookLog.Replace('\', '\\'))\""
     if ($envExit -eq 0) { throw "Expected tool-created env var to be pruned" }
     & $dmc --repo-dir (Join-Path $tmp 'repo') --state-dir (Join-Path $tmp 'state') --machine win-smoke doctor | Out-Null
 
-    # Milestone 3 smoke: monitor check/pause/resume/render, tray --once, Tier-2 doctor entries,
+    # Milestone 3 smoke: tray check/pause/resume/render/install --dry-run, tray --once, Tier-2 doctor entries,
     # idempotent scripts/install.ps1 (zero redownloads on matching version), and self-update.
-    $winRender = & $dmc --repo-dir (Join-Path $tmp 'repo') --state-dir (Join-Path $tmp 'state') --machine win-smoke monitor render --target windows --interval-minutes 15 --with-tray | Out-String
-    if ($winRender -notmatch 'PT15M' -or $winRender -notmatch 'LogonTrigger') { throw "Invalid Windows scheduler render output" }
-    $checkJson = & $dmc --repo-dir (Join-Path $tmp 'repo') --state-dir (Join-Path $tmp 'state') --machine win-smoke monitor check --format json | Out-String
-    if (-not ($checkJson | ConvertFrom-Json).state) { throw "Missing state from monitor check" }
+    $winRender = & $dmc --repo-dir (Join-Path $tmp 'repo') --state-dir (Join-Path $tmp 'state') --machine win-smoke tray render --target windows --interval-minutes 15 | Out-String
+    if ($winRender -notmatch 'dmc-tray\.lnk' -or $winRender -notmatch 'SW_SHOWMINNOACTIVE' -or $winRender -match 'LogonTrigger') { throw "Invalid Windows autostart render output: $winRender" }
+    $dryInstall = & $dmc --repo-dir (Join-Path $tmp 'repo') --state-dir (Join-Path $tmp 'state') --machine win-smoke tray install --dry-run | Out-String
+    if ($dryInstall -notmatch 'Startup shortcut') { throw "Unexpected tray install dry-run output: $dryInstall" }
+    $checkJson = & $dmc --repo-dir (Join-Path $tmp 'repo') --state-dir (Join-Path $tmp 'state') --machine win-smoke tray check --format json | Out-String
+    if (-not ($checkJson | ConvertFrom-Json).state) { throw "Missing state from tray check" }
     if (-not (Test-Path (Join-Path $tmp 'state\status.json'))) { throw "Missing cached status.json" }
-    & $dmc --repo-dir (Join-Path $tmp 'repo') --state-dir (Join-Path $tmp 'state') --machine win-smoke monitor pause | Out-Null
-    $skipped = & $dmc --repo-dir (Join-Path $tmp 'repo') --state-dir (Join-Path $tmp 'state') --machine win-smoke monitor check --if-unpaused | Out-String
+    & $dmc --repo-dir (Join-Path $tmp 'repo') --state-dir (Join-Path $tmp 'state') --machine win-smoke tray pause | Out-Null
+    $skipped = & $dmc --repo-dir (Join-Path $tmp 'repo') --state-dir (Join-Path $tmp 'state') --machine win-smoke tray check --if-unpaused | Out-String
     if ($skipped -notmatch 'paused') { throw "Expected paused check to skip" }
     $trayJson = & $dmc --repo-dir (Join-Path $tmp 'repo') --state-dir (Join-Path $tmp 'state') --machine win-smoke tray --once | Out-String | ConvertFrom-Json
     if (-not $trayJson.paused) { throw "Expected tray --once to reflect paused state" }
-    & $dmc --repo-dir (Join-Path $tmp 'repo') --state-dir (Join-Path $tmp 'state') --machine win-smoke monitor resume | Out-Null
+    & $dmc --repo-dir (Join-Path $tmp 'repo') --state-dir (Join-Path $tmp 'state') --machine win-smoke tray resume | Out-Null
     $doctorOut = & $dmc --repo-dir (Join-Path $tmp 'repo') --state-dir (Join-Path $tmp 'state') --machine win-smoke doctor | Out-String
     foreach ($prov in @('apt', 'dnf', 'flatpak', 'brew')) {
       if ($doctorOut -notmatch "provider $prov`:") { throw "Missing provider $prov in doctor output" }
