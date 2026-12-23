@@ -104,6 +104,20 @@ pub struct SystemCommandRunner;
 impl CommandRunner for SystemCommandRunner {
     fn run(&self, spec: &CommandSpec) -> Result<CommandOutput> {
         let mut cmd = Command::new(&spec.program);
+        #[cfg(windows)]
+        if matches!(
+            spec.program.to_ascii_lowercase().as_str(),
+            "cmd" | "cmd.exe"
+        ) && spec.args.len() == 2
+            && spec.args[0].eq_ignore_ascii_case("/c")
+        {
+            use std::os::windows::process::CommandExt;
+            // Avoid CRT backslash-escaping quotes inside `cmd /C <command>`.
+            cmd.arg("/C").raw_arg(&spec.args[1]);
+        } else {
+            cmd.args(&spec.args);
+        }
+        #[cfg(not(windows))]
         cmd.args(&spec.args);
         cmd.envs(&spec.env);
         if let Some(cwd) = &spec.cwd {

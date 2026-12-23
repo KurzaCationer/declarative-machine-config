@@ -16,14 +16,16 @@ use dmc_core::command::{CommandRunner, CommandSpec, SystemCommandRunner};
 use dmc_core::engine::{SyncOptions, SyncPlan, build_plan, execute_plan};
 use dmc_core::model::{DesiredResource, MachineFacts, ResourceId, normalize_target_path};
 use dmc_core::provider::{PlannedActionKind, ProviderContext};
-use dmc_core::resolver::{load_local_vars, load_repo_manifests, resolve_machine_from_repo};
-use dmc_core::secrets::PlaceholderSecretResolver;
+use dmc_core::resolver::{
+    load_local_overrides, load_local_vars, load_repo_manifests, resolve_machine_from_repo,
+};
+use dmc_core::secrets::{PlaceholderSecretResolver, SecretResolver};
 use dmc_core::state::StateLedger;
 use dmc_core::status::{SyncHealth, SyncStatus};
 use dmc_core::validate::{ValidationOptions, ValidationSeverity, validate_repo};
 use dmc_providers::{
-    WorkerClientOptions, WorkerServerOptions, default_provider_registry, is_process_elevated,
-    open_elevated_session, run_elevated_worker,
+    CompositeSecretResolver, ProtonPassResolver, WorkerClientOptions, WorkerServerOptions,
+    default_provider_registry, is_process_elevated, open_elevated_session, run_elevated_worker,
 };
 
 use crate::paths::{LocalConfig, resolve_paths};
@@ -301,8 +303,30 @@ fn run() -> Result<()> {
             aur_helper,
         } => {
             let machine_id = configured_machine.unwrap_or_else(|| "unknown".to_string());
-            let facts = MachineFacts::detect(&machine_id, Vec::new());
-            let vars = facts.to_vars_map();
+            let local_overrides =
+                load_local_overrides(&state_dir.join("local.toml")).unwrap_or_default();
+            let resolved_opt =
+                resolve_machine_from_repo(&repo_dir, &machine_id, None, &local_overrides.vars).ok();
+            let facts = resolved_opt
+                .as_ref()
+                .map(|r| r.facts.clone())
+                .unwrap_or_else(|| MachineFacts::detect(&machine_id, Vec::new()));
+            let vars = resolved_opt
+                .as_ref()
+                .map(|r| r.vars.clone())
+                .unwrap_or_else(|| facts.to_vars_map());
+            let mut secrets_cfg = resolved_opt
+                .as_ref()
+                .map(|r| r.secrets_config.clone())
+                .unwrap_or_default();
+            secrets_cfg.merge_from(&local_overrides.secrets);
+            let pass_resolver: Arc<dyn SecretResolver> =
+                Arc::new(ProtonPassResolver::new(Arc::new(SystemCommandRunner)));
+            let secrets: Arc<dyn SecretResolver> = Arc::new(CompositeSecretResolver::new(
+                pass_resolver,
+                secrets_cfg,
+                home_dir.clone(),
+            ));
             let ctx = ProviderContext {
                 repo_dir: &repo_dir,
                 home_dir: &home_dir,
@@ -311,7 +335,7 @@ fn run() -> Result<()> {
                 vars: &vars,
                 aur_helper: &aur_helper,
                 runner: &runner,
-                secrets: Arc::new(PlaceholderSecretResolver),
+                secrets,
                 yes: false,
                 dry_run: false,
                 interactive: io::stdin().is_terminal(),
@@ -515,11 +539,26 @@ fn cmd_sync(
     interactive: bool,
 ) -> Result<()> {
     let state_path = state_dir.join("state.json");
-    let local_vars = load_local_vars(&state_dir.join("local.toml"))?;
-    let resolved = resolve_machine_from_repo(repo_dir, machine_id, None, &local_vars)?;
+    let local_overrides = load_local_overrides(&state_dir.join("local.toml"))?;
+    let mut resolved =
+        resolve_machine_from_repo(repo_dir, machine_id, None, &local_overrides.vars)?;
+    resolved.secrets_config.merge_from(&local_overrides.secrets);
     let mut ledger = StateLedger::load(&state_path)?;
     let providers = default_provider_registry(None, None);
     let git_state = git_ops::inspect_git(runner, repo_dir);
+
+    // Keep dry-run strictly non-interactive (never invokes pass-cli or decrypts .age files).
+    let secrets: Arc<dyn SecretResolver> = if dry_run {
+        Arc::new(PlaceholderSecretResolver)
+    } else {
+        let pass_resolver: Arc<dyn SecretResolver> =
+            Arc::new(ProtonPassResolver::new(Arc::new(SystemCommandRunner)));
+        Arc::new(CompositeSecretResolver::new(
+            pass_resolver,
+            resolved.secrets_config.clone(),
+            home_dir.to_path_buf(),
+        ))
+    };
 
     let ctx = ProviderContext {
         repo_dir,
@@ -529,11 +568,11 @@ fn cmd_sync(
         vars: &resolved.vars,
         aur_helper: &resolved.aur_helper,
         runner,
-        secrets: Arc::new(PlaceholderSecretResolver),
+        secrets,
         yes,
         dry_run,
         interactive,
-        read_only: false,
+        read_only: dry_run,
     };
 
     let plan = build_plan(&ctx, &resolved, &ledger, &providers, only)?;
@@ -605,6 +644,13 @@ fn cmd_sync(
             dmc_core::ApplyOutcome::Unchanged { message, .. } => println!("  eq  {message}"),
             dmc_core::ApplyOutcome::Pruned { message } => println!("  rm  {message}"),
             dmc_core::ApplyOutcome::Skipped { message } => println!("  sk  {message}"),
+        }
+    }
+    for hr in &report.hook_results {
+        match &hr.outcome {
+            dmc_core::ApplyOutcome::Changed { message, .. } => println!("  hk  {message}"),
+            dmc_core::ApplyOutcome::Skipped { message } => println!("  sk  {message}"),
+            _ => {}
         }
     }
     for err in &report.errors {
@@ -832,24 +878,34 @@ fn cmd_upgrade(
 
     let mut session: Option<Box<dyn dmc_core::ElevationSession>> = None;
     let elevated_providers = ["pacman", "choco"];
-    let order = ["pacman", "aur", "winget", "scoop", "choco"];
+    let order = [
+        "pacman",
+        "aur",
+        "winget",
+        "scoop",
+        "choco",
+        "mise",
+        "rustup-toolchain",
+        "uv",
+        "npm",
+        "pnpm",
+    ];
     for pname in order {
-        if let Some(filter) = only
-            && filter != pname
-        {
-            continue;
+        if let Some(filter) = only {
+            let matches = filter == pname || (filter == "rustup" && pname == "rustup-toolchain");
+            if !matches {
+                continue;
+            }
         }
         let Some(provider) = providers.get(pname) else {
             continue;
         };
-        if runner
-            .which(if pname == "aur" {
-                &resolved.aur_helper
-            } else {
-                pname
-            })
-            .is_none()
-        {
+        let bin = match pname {
+            "aur" => resolved.aur_helper.as_str(),
+            "rustup-toolchain" => "rustup",
+            other => other,
+        };
+        if runner.which(bin).is_none() {
             continue;
         }
         if elevated_providers.contains(&pname) && !is_process_elevated() {
@@ -955,6 +1011,16 @@ fn cmd_doctor(
         interactive: false,
         read_only: true,
     };
+    let pass_health = ProtonPassResolver::health_check(runner);
+    println!(
+        "secrets pass-cli: {} ({})",
+        if pass_health.available {
+            "available"
+        } else {
+            "unavailable"
+        },
+        pass_health.detail
+    );
     let providers = default_provider_registry(None, None);
     for provider in providers.values() {
         let h = provider.health_check(&ctx);
@@ -989,6 +1055,16 @@ fn print_plan(plan: &SyncPlan) {
         if let Some(diff) = &a.diff {
             println!("{diff}");
         }
+    }
+    for h in &plan.hooks {
+        let elev = if h.hook.elevated { " [elevated]" } else { "" };
+        let triggers = h
+            .triggered_by
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("~ hook:{}{elev} — on_change({triggers})", h.hook.name);
     }
     for skipped in &plan.skipped_pre_existing_orphans {
         println!("  keep {skipped} (pre-existing, never pruned)");
