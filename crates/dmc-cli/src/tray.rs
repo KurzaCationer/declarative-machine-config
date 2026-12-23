@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result};
+#[cfg(windows)]
+use anyhow::Context;
+use anyhow::Result;
 use dmc_core::command::CommandRunner;
 use dmc_core::status::{SyncHealth, SyncStatus};
 
@@ -409,7 +411,7 @@ mod linux_tray {
     impl DmcSniTray {
         fn argb_icon(&self) -> Icon {
             let (width, height, mut data) = icon_rgba(self.view.health, self.view.paused);
-            for pixel in data.chunks_exact_mut(4) {
+            for pixel in data.as_chunks_mut::<4>().0 {
                 pixel.rotate_right(1); // RGBA -> ARGB32 network byte order
             }
             Icon {
@@ -639,7 +641,12 @@ mod windows_tray {
     fn create_badge_icon(view: &TrayView) -> HICON {
         let (_, _, rgba) = icon_rgba(view.health, view.paused);
         let mut bgra = vec![0u8; rgba.len()];
-        for (src, dst) in rgba.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
+        for (src, dst) in rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(bgra.as_chunks_mut::<4>().0.iter_mut())
+        {
             dst[0] = src[2];
             dst[1] = src[1];
             dst[2] = src[0];
