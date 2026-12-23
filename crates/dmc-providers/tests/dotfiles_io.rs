@@ -88,7 +88,8 @@ fn renders_template_saves_backup_on_overwrite_and_prunes() {
     let resource = DesiredResource::Dotfile(df.clone());
     let mut vars = BTreeMap::new();
     vars.insert("editor".into(), toml::Value::String("nvim".into()));
-    let facts = MachineFacts::for_validation("m1", Some("linux"), Some("arch"), Some("x86_64"), vec![]);
+    let facts =
+        MachineFacts::for_validation("m1", Some("linux"), Some("arch"), Some("x86_64"), vec![]);
     let runner = FakeCommandRunner::new();
     let provider = DotfileProvider::new(Arc::new(FixedChoice {
         choice: ConflictChoice::Overwrite,
@@ -115,9 +116,14 @@ fn renders_template_saves_backup_on_overwrite_and_prunes() {
     let obs2 = provider.inspect(&ctx, &resource, Some(&entry)).unwrap();
     assert!(matches!(obs2, InspectState::PresentDrifted { .. }));
     let plan2 = provider.plan(&ctx, &resource, Some(&entry), &obs2).unwrap();
-    let out2 = provider.apply(&ctx, &resource, &plan2, Some(&entry)).unwrap();
+    let out2 = provider
+        .apply(&ctx, &resource, &plan2, Some(&entry))
+        .unwrap();
     let backup = match out2 {
-        ApplyOutcome::Changed { backup_path: Some(b), .. } => b,
+        ApplyOutcome::Changed {
+            backup_path: Some(b),
+            ..
+        } => b,
         other => panic!("expected backup on overwrite, got {other:?}"),
     };
     assert_eq!(std::fs::read_to_string(backup).unwrap(), "editor=nano\n");
@@ -167,7 +173,8 @@ fn three_way_merge_and_capture_refuses_template() {
     };
     let resource = DesiredResource::Dotfile(df.clone());
     let vars = BTreeMap::new();
-    let facts = MachineFacts::for_validation("m1", Some("linux"), Some("arch"), Some("x86_64"), vec![]);
+    let facts =
+        MachineFacts::for_validation("m1", Some("linux"), Some("arch"), Some("x86_64"), vec![]);
     let runner = FakeCommandRunner::new();
     let merger = DotfileProvider::new(Arc::new(FixedChoice {
         choice: ConflictChoice::Merge,
@@ -235,7 +242,8 @@ fn read_only_check_tracks_secret_template_by_source_hash_without_exposing_secret
     };
     let resource = DesiredResource::Dotfile(df);
     let vars = BTreeMap::new();
-    let facts = MachineFacts::for_validation("m1", Some("linux"), Some("arch"), Some("x86_64"), vec![]);
+    let facts =
+        MachineFacts::for_validation("m1", Some("linux"), Some("arch"), Some("x86_64"), vec![]);
     let runner = FakeCommandRunner::new();
     let provider = DotfileProvider::default();
 
@@ -260,7 +268,10 @@ fn read_only_check_tracks_secret_template_by_source_hash_without_exposing_secret
         other => panic!("unexpected: {other:?}"),
     };
     assert!(entry.contains_secrets);
-    assert!(entry.base_snapshot_hash.is_none(), "must never save plaintext secret base snapshot");
+    assert!(
+        entry.base_snapshot_hash.is_none(),
+        "must never save plaintext secret base snapshot"
+    );
     let ledger_json = serde_json::to_string(&entry).unwrap();
     assert!(!ledger_json.contains("super-secret-value"));
 
@@ -270,7 +281,11 @@ fn read_only_check_tracks_secret_template_by_source_hash_without_exposing_secret
     assert!(matches!(ro_obs, InspectState::PresentMatching { .. }));
 
     // Changing template source causes read-only check to flag Drift without resolving secrets.
-    std::fs::write(&src, "token={{ secret(\"pass://Vault/App/Token\") }}\n# changed\n").unwrap();
+    std::fs::write(
+        &src,
+        "token={{ secret(\"pass://Vault/App/Token\") }}\n# changed\n",
+    )
+    .unwrap();
     let ro_obs2 = provider.inspect(&ro_ctx, &resource, Some(&entry)).unwrap();
     assert!(matches!(ro_obs2, InspectState::PresentDrifted { .. }));
 }

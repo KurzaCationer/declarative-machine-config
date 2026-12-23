@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/dmc-core",
     "crates/dmc-providers",
+    "crates/dmc-cli",
 ]
 
 [workspace.package]
@@ -14,11 +15,15 @@ repository = "https://github.com/KurzaCationer/declarative-machine-config"
 
 [workspace.dependencies]
 anyhow = "1.0"
+assert_cmd = "2.0"
 chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
 diffy = "0.4"
+directories = "6.0"
 hex = "0.4"
 libc = "0.2"
 minijinja = { version = "2.9", features = ["loader", "builtins"] }
+predicates = "3.1"
 schemars = { version = "0.8", features = ["chrono"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -27,6 +32,8 @@ similar = "2.7"
 tempfile = "3.19"
 thiserror = "2.0"
 toml = "0.8"
+toml_edit = "0.22"
+ureq = { version = "2.12", features = ["json"] }
 uuid = { version = "1.16", features = ["v4", "serde"] }
 which = "7.0"
 windows-sys = { version = "0.61", features = [

@@ -173,13 +173,15 @@ pub fn check_profile_graph(profiles: &BTreeMap<String, (PathBuf, ProfileManifest
                 }
             };
         }
-        let (_, manifest) = profiles.get(name).ok_or_else(|| CoreError::MissingProfile {
-            profile: name.to_string(),
-            from: stack
-                .last()
-                .cloned()
-                .unwrap_or_else(|| "<root>".to_string()),
-        })?;
+        let (_, manifest) = profiles
+            .get(name)
+            .ok_or_else(|| CoreError::MissingProfile {
+                profile: name.to_string(),
+                from: stack
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| "<root>".to_string()),
+            })?;
         state.insert(name.to_string(), Visit::Visiting);
         stack.push(name.to_string());
         for child in &manifest.include {
@@ -241,10 +243,14 @@ pub fn resolve_machine(
     facts: &MachineFacts,
     local_vars: &BTreeMap<String, toml::Value>,
 ) -> Result<ResolvedMachine> {
-    let (_, machine) = manifests
-        .machines
-        .get(machine_id)
-        .ok_or_else(|| CoreError::ManifestNotFound(manifests.repo_dir.join("machines").join(format!("{machine_id}.toml"))))?;
+    let (_, machine) = manifests.machines.get(machine_id).ok_or_else(|| {
+        CoreError::ManifestNotFound(
+            manifests
+                .repo_dir
+                .join("machines")
+                .join(format!("{machine_id}.toml")),
+        )
+    })?;
 
     // Build topological order of active profiles matching platform `[when]` conditions.
     let mut ordered_profiles: Vec<String> = Vec::new();
@@ -299,12 +305,8 @@ pub fn resolve_machine(
             &mut packages,
         );
         for df in &pmanifest.dotfiles {
-            let candidate = build_dotfile_candidate(
-                &manifests.repo_dir,
-                Some(pname),
-                df,
-                origin.clone(),
-            )?;
+            let candidate =
+                build_dotfile_candidate(&manifests.repo_dir, Some(pname), df, origin.clone())?;
             dotfile_candidates
                 .entry(candidate.target_normalized.clone())
                 .or_default()
@@ -324,12 +326,8 @@ pub fn resolve_machine(
         &mut packages,
     );
     for df in &machine.dotfiles {
-        let candidate = build_dotfile_candidate(
-            &manifests.repo_dir,
-            None,
-            df,
-            machine_origin.clone(),
-        )?;
+        let candidate =
+            build_dotfile_candidate(&manifests.repo_dir, None, df, machine_origin.clone())?;
         dotfile_candidates
             .entry(candidate.target_normalized.clone())
             .or_default()
@@ -435,10 +433,12 @@ fn visit_profile(
             cycle: cycle_nodes.join(" -> "),
         });
     }
-    let (_, manifest) = profiles.get(name).ok_or_else(|| CoreError::MissingProfile {
-        profile: name.to_string(),
-        from: from.to_string(),
-    })?;
+    let (_, manifest) = profiles
+        .get(name)
+        .ok_or_else(|| CoreError::MissingProfile {
+            profile: name.to_string(),
+            from: from.to_string(),
+        })?;
 
     if let Some(cond) = &manifest.when
         && !cond.matches(&facts.os, &facts.distro, &facts.arch)
@@ -503,11 +503,13 @@ fn insert_bucket(
     origin: &ResourceOrigin,
 ) {
     let key = entry.name().to_string();
-    let slot = buckets.entry(key.clone()).or_insert_with(|| DesiredScoopBucket {
-        name: key,
-        url: entry.url().map(str::to_string),
-        origins: Vec::new(),
-    });
+    let slot = buckets
+        .entry(key.clone())
+        .or_insert_with(|| DesiredScoopBucket {
+            name: key,
+            url: entry.url().map(str::to_string),
+            origins: Vec::new(),
+        });
     if slot.url.is_none()
         && let Some(url) = entry.url()
     {
@@ -545,7 +547,9 @@ fn build_dotfile_candidate(
 ) -> Result<DesiredDotfile> {
     let source_rel = validate_relative_source_path(&entry.source)?;
     let target_normalized = normalize_target_path(&entry.target)?;
-    let is_template = entry.template.unwrap_or_else(|| source_rel.ends_with(".tmpl"));
+    let is_template = entry
+        .template
+        .unwrap_or_else(|| source_rel.ends_with(".tmpl"));
 
     if entry.mode == DotfileMode::Symlink && is_template {
         return Err(CoreError::InvalidPath {
@@ -557,7 +561,10 @@ fn build_dotfile_candidate(
 
     let shared_path = join_rel(repo_dir.join("files"), &source_rel);
     let source_path = if let Some(pname) = profile_name {
-        let colocated = join_rel(repo_dir.join("profiles").join(pname).join("files"), &source_rel);
+        let colocated = join_rel(
+            repo_dir.join("profiles").join(pname).join("files"),
+            &source_rel,
+        );
         if colocated.exists() || !shared_path.exists() {
             colocated
         } else {

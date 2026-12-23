@@ -60,7 +60,8 @@ fn make_ctx<'a>(
 #[test]
 fn pacman_avoids_partial_upgrades_and_prunes_with_rs_only() {
     let tmp = TempDir::new().unwrap();
-    let facts = MachineFacts::for_validation("m1", Some("linux"), Some("arch"), Some("x86_64"), vec![]);
+    let facts =
+        MachineFacts::for_validation("m1", Some("linux"), Some("arch"), Some("x86_64"), vec![]);
     let vars = BTreeMap::new();
     let runner = FakeCommandRunner::new().with_binaries(["pacman"]);
     let provider = PacmanProvider;
@@ -74,7 +75,10 @@ fn pacman_avoids_partial_upgrades_and_prunes_with_rs_only() {
         CommandOutput::fail(1, "error: failed retrieving file 'extra.db' : 404"),
     );
     runner.stub_exact("pacman -Syu --noconfirm", CommandOutput::ok(""));
-    runner.stub_exact("pacman -S --needed --noconfirm ripgrep", CommandOutput::ok(""));
+    runner.stub_exact(
+        "pacman -S --needed --noconfirm ripgrep",
+        CommandOutput::ok(""),
+    );
 
     let obs = provider.inspect(&ctx, &res, None).unwrap();
     assert_eq!(obs, InspectState::Absent);
@@ -109,7 +113,8 @@ fn pacman_avoids_partial_upgrades_and_prunes_with_rs_only() {
 #[test]
 fn aur_runs_unprivileged_interactive_by_default_and_respects_declined_bootstrap() {
     let tmp = TempDir::new().unwrap();
-    let facts = MachineFacts::for_validation("m1", Some("linux"), Some("arch"), Some("x86_64"), vec![]);
+    let facts =
+        MachineFacts::for_validation("m1", Some("linux"), Some("arch"), Some("x86_64"), vec![]);
     let vars = BTreeMap::new();
     let runner = FakeCommandRunner::new().with_binaries(["pacman"]);
     let provider = AurProvider::new(Arc::new(FixedBootstrap(false)));
@@ -137,7 +142,13 @@ fn aur_runs_unprivileged_interactive_by_default_and_respects_declined_bootstrap(
 #[test]
 fn winget_matches_exact_id_and_honors_interactive_flag() {
     let tmp = TempDir::new().unwrap();
-    let facts = MachineFacts::for_validation("m1", Some("windows"), Some("windows11"), Some("x86_64"), vec![]);
+    let facts = MachineFacts::for_validation(
+        "m1",
+        Some("windows"),
+        Some("windows11"),
+        Some("x86_64"),
+        vec![],
+    );
     let vars = BTreeMap::new();
     let runner = FakeCommandRunner::new().with_binaries(["winget"]);
     let provider = WingetProvider;
@@ -149,14 +160,19 @@ fn winget_matches_exact_id_and_honors_interactive_flag() {
         CommandOutput::ok("GitHub CLI  GitHub.cli  2.50.0  winget\n"),
     );
     let git_res = pkg(PackageProviderKind::Winget, "Git.Git", false);
-    assert_eq!(provider.inspect(&ctx, &git_res, None).unwrap(), InspectState::Absent);
+    assert_eq!(
+        provider.inspect(&ctx, &git_res, None).unwrap(),
+        InspectState::Absent
+    );
 
     // Silent install by default.
     runner.stub_exact(
         "winget install --exact --id Git.Git --accept-package-agreements --accept-source-agreements --silent",
         CommandOutput::ok(""),
     );
-    let plan = provider.plan(&ctx, &git_res, None, &InspectState::Absent).unwrap();
+    let plan = provider
+        .plan(&ctx, &git_res, None, &InspectState::Absent)
+        .unwrap();
     let _ = provider.apply(&ctx, &git_res, &plan, None).unwrap();
 
     // Opt-in interactive = true omits --silent.
@@ -165,7 +181,9 @@ fn winget_matches_exact_id_and_honors_interactive_flag() {
         "winget install --exact --id Valve.Steam --accept-package-agreements --accept-source-agreements",
         CommandOutput::ok(""),
     );
-    let plan_steam = provider.plan(&ctx, &steam_res, None, &InspectState::Absent).unwrap();
+    let plan_steam = provider
+        .plan(&ctx, &steam_res, None, &InspectState::Absent)
+        .unwrap();
     let _ = provider.apply(&ctx, &steam_res, &plan_steam, None).unwrap();
     let last_spec = runner.recorded().pop().unwrap();
     assert!(last_spec.interactive);
@@ -175,7 +193,13 @@ fn winget_matches_exact_id_and_honors_interactive_flag() {
 #[test]
 fn scoop_buckets_apps_and_choco_exact_matching_and_elevation() {
     let tmp = TempDir::new().unwrap();
-    let facts = MachineFacts::for_validation("m1", Some("windows"), Some("windows11"), Some("x86_64"), vec![]);
+    let facts = MachineFacts::for_validation(
+        "m1",
+        Some("windows"),
+        Some("windows11"),
+        Some("x86_64"),
+        vec![],
+    );
     let vars = BTreeMap::new();
     let runner = FakeCommandRunner::new().with_binaries(["scoop", "choco"]);
     let ctx = make_ctx(&tmp, &facts, &vars, &runner, true, false);
@@ -190,9 +214,14 @@ fn scoop_buckets_apps_and_choco_exact_matching_and_elevation() {
         "scoop bucket list",
         CommandOutput::ok("Name  Source  Updated\n----  ------  -------\nmain  https://github.com/ScoopInstaller/Main  2026-01-01\n"),
     );
-    assert_eq!(bucket_provider.inspect(&ctx, &bucket_res, None).unwrap(), InspectState::Absent);
+    assert_eq!(
+        bucket_provider.inspect(&ctx, &bucket_res, None).unwrap(),
+        InspectState::Absent
+    );
     runner.stub_exact("scoop bucket add extras", CommandOutput::ok(""));
-    let bp = bucket_provider.plan(&ctx, &bucket_res, None, &InspectState::Absent).unwrap();
+    let bp = bucket_provider
+        .plan(&ctx, &bucket_res, None, &InspectState::Absent)
+        .unwrap();
     assert!(!bp.elevated);
     let _ = bucket_provider.apply(&ctx, &bucket_res, &bp, None).unwrap();
 
@@ -203,7 +232,10 @@ fn scoop_buckets_apps_and_choco_exact_matching_and_elevation() {
         CommandOutput::ok("Installed apps:\nName     Version  Source\n----     -------  ------\ngit-lfs  3.5.1    main\n"),
     );
     // Must not falsely match `git-lfs` as `git`.
-    assert_eq!(scoop_provider.inspect(&ctx, &scoop_res, None).unwrap(), InspectState::Absent);
+    assert_eq!(
+        scoop_provider.inspect(&ctx, &scoop_res, None).unwrap(),
+        InspectState::Absent
+    );
 
     let choco_provider = ChocoProvider::new(Arc::new(FixedBootstrap(false)));
     let choco_res = pkg(PackageProviderKind::Choco, "7zip", false);

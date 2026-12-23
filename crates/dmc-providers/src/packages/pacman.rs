@@ -117,9 +117,11 @@ impl Provider for PacmanProvider {
         }
         args.push(&pkg);
 
-        let install = ctx
-            .runner
-            .run(&CommandSpec::new("pacman", args.clone()).elevated(true).interactive(!ctx.yes && ctx.interactive))?;
+        let install = ctx.runner.run(
+            &CommandSpec::new("pacman", args.clone())
+                .elevated(true)
+                .interactive(!ctx.yes && ctx.interactive),
+        )?;
         if install.success() {
             let provenance = ledger_entry
                 .map(|e| e.provenance)
@@ -137,9 +139,11 @@ impl Provider for PacmanProvider {
             if ctx.yes {
                 syu_args.push("--noconfirm");
             }
-            let syu = ctx
-                .runner
-                .run(&CommandSpec::new("pacman", syu_args).elevated(true).interactive(!ctx.yes && ctx.interactive))?;
+            let syu = ctx.runner.run(
+                &CommandSpec::new("pacman", syu_args)
+                    .elevated(true)
+                    .interactive(!ctx.yes && ctx.interactive),
+            )?;
             if !syu.success() {
                 return Err(CoreError::Provider {
                     provider: "pacman".to_string(),
@@ -150,9 +154,11 @@ impl Provider for PacmanProvider {
                     ),
                 });
             }
-            let retry = ctx
-                .runner
-                .run(&CommandSpec::new("pacman", args).elevated(true).interactive(!ctx.yes && ctx.interactive))?;
+            let retry = ctx.runner.run(
+                &CommandSpec::new("pacman", args)
+                    .elevated(true)
+                    .interactive(!ctx.yes && ctx.interactive),
+            )?;
             if retry.success() {
                 let provenance = ledger_entry
                     .map(|e| e.provenance)
@@ -184,9 +190,11 @@ impl Provider for PacmanProvider {
             args.push("--noconfirm");
         }
         args.push(&entry.id);
-        let out = ctx
-            .runner
-            .run(&CommandSpec::new("pacman", args).elevated(true).interactive(!ctx.yes && ctx.interactive))?;
+        let out = ctx.runner.run(
+            &CommandSpec::new("pacman", args)
+                .elevated(true)
+                .interactive(!ctx.yes && ctx.interactive),
+        )?;
         if !out.success() {
             return Err(CoreError::Provider {
                 provider: "pacman".to_string(),
@@ -207,9 +215,11 @@ impl Provider for PacmanProvider {
         if ctx.yes {
             args.push("--noconfirm");
         }
-        let out = ctx
-            .runner
-            .run(&CommandSpec::new("pacman", args).elevated(true).interactive(!ctx.yes && ctx.interactive))?;
+        let out = ctx.runner.run(
+            &CommandSpec::new("pacman", args)
+                .elevated(true)
+                .interactive(!ctx.yes && ctx.interactive),
+        )?;
         if !out.success() {
             return Err(CoreError::Provider {
                 provider: "pacman".to_string(),

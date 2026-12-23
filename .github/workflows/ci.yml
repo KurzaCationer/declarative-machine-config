@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  archlinux:
+    name: Arch Linux (tests + smoke)
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Install toolchain and git
+        run: pacman -Syu --noconfirm rust cargo clippy rustfmt git sudo base-devel
+
+      - uses: actions/checkout@v4
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Layers 1–3 tests
+        run: cargo test --workspace
+
+      - name: Layer 4 smoke test (Arch)
+        run: |
+          set -euo pipefail
+          cargo build --bin dmc
+          DMC="$PWD/target/debug/dmc"
+          TMP="$(mktemp -d)"
+          trap 'rm -rf "$TMP"' EXIT
+          "$DMC" --version
+          "$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke init --yes
+          "$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" validate --strict
+          "$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke status --format json
+
+  windows:
+    name: Windows 11 (tests + smoke)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Layers 1–3 tests
+        run: cargo test --workspace
+
+      - name: Layer 4 smoke test (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --bin dmc
+          $dmc = Join-Path $PWD 'target\debug\dmc.exe'
+          $tmp = New-Item -ItemType Directory -Path (Join-Path $env:TEMP "dmc-smoke-$([guid]::NewGuid())")
+          try {
+            & $dmc --version
+            & $dmc --repo-dir (Join-Path $tmp 'repo') --state-dir (Join-Path $tmp 'state') --machine win-smoke init --yes
+            & $dmc --repo-dir (Join-Path $tmp 'repo') --state-dir (Join-Path $tmp 'state') validate --strict
+            $json = & $dmc --repo-dir (Join-Path $tmp 'repo') --state-dir (Join-Path $tmp 'state') --machine win-smoke status --format json
+            $parsed = $json | ConvertFrom-Json
+            if (-not $parsed.state) { throw "Missing state in SyncStatus JSON" }
+          } finally {
+            Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+          }

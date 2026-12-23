@@ -1,0 +1,1007 @@
+mod auth;
+mod capture_cmd;
+mod git_ops;
+mod paths;
+
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use clap::{Parser, Subcommand, ValueEnum};
+use dmc_core::combined_json_schema;
+use dmc_core::command::{CommandRunner, CommandSpec, SystemCommandRunner};
+use dmc_core::engine::{SyncOptions, SyncPlan, build_plan, execute_plan};
+use dmc_core::model::{DesiredResource, MachineFacts, ResourceId, normalize_target_path};
+use dmc_core::provider::{PlannedActionKind, ProviderContext};
+use dmc_core::resolver::{load_local_vars, load_repo_manifests, resolve_machine_from_repo};
+use dmc_core::secrets::PlaceholderSecretResolver;
+use dmc_core::state::StateLedger;
+use dmc_core::status::{SyncHealth, SyncStatus};
+use dmc_core::validate::{ValidationOptions, ValidationSeverity, validate_repo};
+use dmc_providers::{
+    WorkerClientOptions, WorkerServerOptions, default_provider_registry, is_process_elevated,
+    open_elevated_session, run_elevated_worker,
+};
+
+use crate::paths::{LocalConfig, resolve_paths};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "dmc",
+    version,
+    about = "Declarative Machine Config — cross-platform packages, dotfiles, and OS settings"
+)]
+struct Cli {
+    /// Override Config Repository checkout path.
+    #[arg(long, global = true, env = "DMC_REPO_DIR")]
+    repo_dir: Option<PathBuf>,
+
+    /// Override local state directory (contains state.json, config.toml, local.toml).
+    #[arg(long, global = true, env = "DMC_STATE_DIR")]
+    state_dir: Option<PathBuf>,
+
+    /// Override active declarative Machine ID.
+    #[arg(long, global = true, env = "DMC_MACHINE_ID")]
+    machine: Option<String>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Initialize local Config Repository checkout and select/scaffold a Machine manifest.
+    Init {
+        /// Optional git URL of the Config Repository.
+        repo_url: Option<String>,
+        /// Auto-accept prompts and use suggested Machine ID if omitted.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Converge this Machine with its Config Repository.
+    Sync {
+        /// Show planned actions and diffs without applying or elevating.
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip confirmation prompts and pass non-interactive flags where appropriate.
+        #[arg(long)]
+        yes: bool,
+        /// Skip pulling remote commits before planning.
+        #[arg(long, alias = "offline")]
+        no_pull: bool,
+        /// Restrict sync to a single provider or profile name.
+        #[arg(long)]
+        only: Option<String>,
+    },
+    /// Show full planned actions and unified file diffs without applying.
+    Diff {
+        /// Restrict diff to a single provider or profile name.
+        #[arg(long)]
+        only: Option<String>,
+    },
+    /// Print read-only Drift and Sync Status (never invokes sudo, UAC, or pass-cli).
+    Status {
+        #[arg(long, value_enum, default_value_t = StatusFormat::Human)]
+        format: StatusFormat,
+    },
+    /// Pull local edits or untracked files/packages back into the Config Repository.
+    Capture {
+        /// File path or `<provider>:<package>` identifier.
+        target: String,
+        /// Target Profile name to write into (defaults to active Machine manifest for new items).
+        #[arg(long)]
+        profile: Option<String>,
+    },
+    /// Open the backing source file or `.tmpl` in `$EDITOR` and offer to apply.
+    Edit {
+        /// Managed dotfile target path (e.g. `~/.gitconfig`).
+        path: String,
+    },
+    /// Run offline validation across all Machine and Profile manifests.
+    Validate {
+        /// Treat warnings (such as dangling excludes) as errors.
+        #[arg(long)]
+        strict: bool,
+        /// Emit structured JSON validation report.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the generated JSON Schema bundle for editor validation.
+    Schema,
+    /// Explicitly upgrade installed packages via native Providers (separate from Sync).
+    Upgrade {
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        only: Option<String>,
+    },
+    /// Check Provider health, Config Repo validity, elevation state, and State Ledger integrity.
+    Doctor,
+    /// Print the resolved local Config Repository path.
+    RepoPath,
+    /// Run a git command inside the local Config Repository.
+    Git {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Hidden internal self-worker used for single-prompt batched elevation.
+    #[command(name = "__elevated-worker", hide = true)]
+    ElevatedWorker {
+        #[arg(long)]
+        endpoint: String,
+        #[arg(long)]
+        token_file: PathBuf,
+        #[arg(long)]
+        aur_helper: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum StatusFormat {
+    Human,
+    Json,
+    Waybar,
+    Prompt,
+}
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("error: {err:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let cli = Cli::parse();
+    let (home_dir, state_dir, repo_dir, configured_machine) =
+        resolve_paths(cli.repo_dir, cli.state_dir, cli.machine)?;
+    let runner = SystemCommandRunner;
+    let interactive = io::stdin().is_terminal();
+
+    match cli.command {
+        Commands::RepoPath => {
+            println!("{}", repo_dir.display());
+            Ok(())
+        }
+        Commands::Schema => {
+            println!("{}", serde_json::to_string_pretty(&combined_json_schema())?);
+            Ok(())
+        }
+        Commands::Git { args } => {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&repo_dir)
+                .args(&args)
+                .status()
+                .context("failed to execute git")?;
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        Commands::Validate { strict, json } => {
+            let local_vars = load_local_vars(&state_dir.join("local.toml")).unwrap_or_default();
+            let report = validate_repo(&repo_dir, &ValidationOptions { strict, local_vars });
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                for issue in &report.issues {
+                    let sev = match issue.severity {
+                        ValidationSeverity::Error => "ERROR",
+                        ValidationSeverity::Warning => "WARN",
+                    };
+                    eprintln!("[{sev}] {}: {}", issue.code, issue.message);
+                }
+                println!(
+                    "checked {} machine(s), {} profile(s): {} error(s), {} warning(s)",
+                    report.machines_checked,
+                    report.profiles_checked,
+                    report.error_count(),
+                    report.warning_count()
+                );
+            }
+            if !report.is_ok() {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        Commands::Init { repo_url, yes } => cmd_init(
+            &runner,
+            &repo_dir,
+            &state_dir,
+            repo_url.as_deref(),
+            configured_machine.as_deref(),
+            yes,
+            interactive,
+        ),
+        Commands::Sync {
+            dry_run,
+            yes,
+            no_pull,
+            only,
+        } => {
+            let machine_id = require_machine_id(configured_machine)?;
+            if !no_pull && let Some(msg) = git_ops::pull_ff_only_if_clean(&runner, &repo_dir) {
+                println!("{msg}");
+            }
+            cmd_sync(
+                &runner,
+                &repo_dir,
+                &home_dir,
+                &state_dir,
+                &machine_id,
+                dry_run,
+                yes,
+                only.as_deref(),
+                interactive,
+            )
+        }
+        Commands::Diff { only } => {
+            let machine_id = require_machine_id(configured_machine)?;
+            cmd_diff(
+                &runner,
+                &repo_dir,
+                &home_dir,
+                &state_dir,
+                &machine_id,
+                only.as_deref(),
+            )
+        }
+        Commands::Status { format } => cmd_status(
+            &runner,
+            &repo_dir,
+            &home_dir,
+            &state_dir,
+            configured_machine.as_deref(),
+            format,
+        ),
+        Commands::Capture { target, profile } => {
+            let machine_id = require_machine_id(configured_machine)?;
+            let local_vars = load_local_vars(&state_dir.join("local.toml"))?;
+            let resolved = resolve_machine_from_repo(&repo_dir, &machine_id, None, &local_vars)?;
+            let msg = capture_cmd::run_capture(&resolved, &home_dir, &target, profile.as_deref())?;
+            println!("{msg}");
+            Ok(())
+        }
+        Commands::Edit { path } => {
+            let machine_id = require_machine_id(configured_machine)?;
+            cmd_edit(
+                &runner,
+                &repo_dir,
+                &home_dir,
+                &state_dir,
+                &machine_id,
+                &path,
+                interactive,
+            )
+        }
+        Commands::Upgrade { yes, only } => {
+            let machine_id = require_machine_id(configured_machine)?;
+            cmd_upgrade(
+                &runner,
+                &repo_dir,
+                &home_dir,
+                &state_dir,
+                &machine_id,
+                yes,
+                only.as_deref(),
+                interactive,
+            )
+        }
+        Commands::Doctor => cmd_doctor(
+            &runner,
+            &repo_dir,
+            &home_dir,
+            &state_dir,
+            configured_machine.as_deref(),
+        ),
+        Commands::ElevatedWorker {
+            endpoint,
+            token_file,
+            aur_helper,
+        } => {
+            let machine_id = configured_machine.unwrap_or_else(|| "unknown".to_string());
+            let facts = MachineFacts::detect(&machine_id, Vec::new());
+            let vars = facts.to_vars_map();
+            let ctx = ProviderContext {
+                repo_dir: &repo_dir,
+                home_dir: &home_dir,
+                state_dir: &state_dir,
+                facts: &facts,
+                vars: &vars,
+                aur_helper: &aur_helper,
+                runner: &runner,
+                secrets: Arc::new(PlaceholderSecretResolver),
+                yes: false,
+                dry_run: false,
+                interactive: io::stdin().is_terminal(),
+                read_only: false,
+            };
+            let providers = default_provider_registry(None, None);
+            run_elevated_worker(
+                &WorkerServerOptions {
+                    endpoint,
+                    token_file,
+                },
+                &ctx,
+                &providers,
+            )?;
+            Ok(())
+        }
+    }
+}
+
+fn require_machine_id(machine_id: Option<String>) -> Result<String> {
+    machine_id.context(
+        "no Machine ID configured yet; run `dmc init` or pass `--machine <id>` / set DMC_MACHINE_ID",
+    )
+}
+
+fn ensure_git_installed(runner: &dyn CommandRunner, yes: bool, interactive: bool) -> Result<()> {
+    if runner.which("git").is_some() {
+        return Ok(());
+    }
+    if cfg!(windows) && runner.which("winget").is_some() {
+        let should_install = yes
+            || !interactive
+            || confirm_prompt("`git` is missing. Install Git.Git via winget now?")?;
+        if !should_install {
+            bail!("git is required; install it and re-run `dmc init`");
+        }
+        let out = runner.run(&CommandSpec::new(
+            "winget",
+            [
+                "install",
+                "--exact",
+                "--id",
+                "Git.Git",
+                "--accept-package-agreements",
+                "--accept-source-agreements",
+                "--silent",
+            ],
+        ))?;
+        if !out.success() {
+            bail!("failed to install git via winget: {}", out.stderr.trim());
+        }
+        return Ok(());
+    }
+    bail!("git is not installed on PATH; install git and re-run `dmc init`");
+}
+
+fn cmd_init(
+    runner: &dyn CommandRunner,
+    repo_dir: &Path,
+    state_dir: &Path,
+    repo_url: Option<&str>,
+    machine_override: Option<&str>,
+    yes: bool,
+    interactive: bool,
+) -> Result<()> {
+    if let Some(url) = repo_url {
+        ensure_git_installed(runner, yes, interactive)?;
+        if !repo_dir.join(".git").exists() {
+            if let Some(parent) = repo_dir.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let clone_out = runner.run(&CommandSpec::new(
+                "git",
+                ["clone", url, &repo_dir.to_string_lossy()],
+            ))?;
+            if !clone_out.success() {
+                if interactive && url.starts_with("https://github.com/") {
+                    if let Some(creds) = auth::prompt_clone_auth_fallback(url)? {
+                        let authed_url = url.replacen("https://", &format!("https://{creds}@"), 1);
+                        let retry = runner.run(&CommandSpec::new(
+                            "git",
+                            ["clone", &authed_url, &repo_dir.to_string_lossy()],
+                        ))?;
+                        if !retry.success() {
+                            bail!("authenticated clone failed (check token/access)");
+                        }
+                        // Reset remote URL so plaintext PAT is never saved inside `.git/config`.
+                        let _ = runner.run(&CommandSpec::new(
+                            "git",
+                            [
+                                "-C",
+                                &repo_dir.to_string_lossy(),
+                                "remote",
+                                "set-url",
+                                "origin",
+                                url,
+                            ],
+                        ));
+                    } else {
+                        bail!("clone cancelled");
+                    }
+                } else {
+                    bail!("git clone failed: {}", clone_out.stderr.trim());
+                }
+            }
+        }
+    } else if !repo_dir.exists() {
+        std::fs::create_dir_all(repo_dir.join("machines"))?;
+        std::fs::create_dir_all(repo_dir.join("profiles").join("base").join("files"))?;
+        std::fs::create_dir_all(repo_dir.join("files"))?;
+        std::fs::write(
+            repo_dir.join("profiles").join("base").join("profile.toml"),
+            "description = \"Shared base profile\"\n\n[vars]\n\n[packages]\n",
+        )?;
+        if runner.which("git").is_some() {
+            let _ = runner.run(&CommandSpec::new(
+                "git",
+                ["init", &repo_dir.to_string_lossy()],
+            ));
+        }
+    }
+
+    let manifests = load_repo_manifests(repo_dir).unwrap_or(dmc_core::resolver::RepoManifests {
+        repo_dir: repo_dir.to_path_buf(),
+        machines: Default::default(),
+        profiles: Default::default(),
+    });
+    let facts = MachineFacts::detect("hint", Vec::new());
+    let hint_id = format!(
+        "{}-{}",
+        facts.hostname.to_ascii_lowercase().replace(' ', "-"),
+        facts.os
+    );
+
+    let machine_id = if let Some(m) = machine_override {
+        m.to_string()
+    } else if yes || !interactive {
+        if manifests.machines.len() == 1 {
+            manifests.machines.keys().next().unwrap().clone()
+        } else {
+            hint_id.clone()
+        }
+    } else {
+        if !manifests.machines.is_empty() {
+            eprintln!("Existing machines in Config Repository:");
+            for k in manifests.machines.keys() {
+                eprintln!("  - {k}");
+            }
+        }
+        eprint!("Select or create Machine ID [hint: {hint_id}]: ");
+        io::stderr().flush()?;
+        let mut line = String::new();
+        io::stdin().read_line(&mut line)?;
+        let chosen = line.trim();
+        if chosen.is_empty() {
+            hint_id.clone()
+        } else {
+            chosen.to_string()
+        }
+    };
+
+    let machine_file = repo_dir.join("machines").join(format!("{machine_id}.toml"));
+    if !machine_file.exists() {
+        std::fs::create_dir_all(machine_file.parent().unwrap())?;
+        let default_profiles = if manifests.profiles.contains_key("base") {
+            "[\"base\"]"
+        } else {
+            "[]"
+        };
+        let content = format!(
+            "id = \"{machine_id}\"\nos = \"{}\"\ndistro = \"{}\"\narch = \"{}\"\nprofiles = {default_profiles}\nexclude = []\n\n[vars]\n\n[packages]\n",
+            facts.os, facts.distro, facts.arch
+        );
+        std::fs::write(&machine_file, content)?;
+        println!("scaffolded {}", machine_file.display());
+    }
+
+    LocalConfig {
+        machine_id: Some(machine_id.clone()),
+        repo_dir: Some(repo_dir.to_path_buf()),
+    }
+    .save(state_dir)?;
+
+    println!(
+        "initialized dmc for machine '{machine_id}' using repo {}",
+        repo_dir.display()
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_sync(
+    runner: &dyn CommandRunner,
+    repo_dir: &Path,
+    home_dir: &Path,
+    state_dir: &Path,
+    machine_id: &str,
+    dry_run: bool,
+    yes: bool,
+    only: Option<&str>,
+    interactive: bool,
+) -> Result<()> {
+    let state_path = state_dir.join("state.json");
+    let local_vars = load_local_vars(&state_dir.join("local.toml"))?;
+    let resolved = resolve_machine_from_repo(repo_dir, machine_id, None, &local_vars)?;
+    let mut ledger = StateLedger::load(&state_path)?;
+    let providers = default_provider_registry(None, None);
+    let git_state = git_ops::inspect_git(runner, repo_dir);
+
+    let ctx = ProviderContext {
+        repo_dir,
+        home_dir,
+        state_dir,
+        facts: &resolved.facts,
+        vars: &resolved.vars,
+        aur_helper: &resolved.aur_helper,
+        runner,
+        secrets: Arc::new(PlaceholderSecretResolver),
+        yes,
+        dry_run,
+        interactive,
+        read_only: false,
+    };
+
+    let plan = build_plan(&ctx, &resolved, &ledger, &providers, only)?;
+    print_plan(&plan);
+
+    let mutating = plan.mutating_count();
+    let recording = plan
+        .items
+        .iter()
+        .filter(|i| i.action().kind == PlannedActionKind::RecordPreExisting)
+        .count();
+
+    if mutating == 0 && recording == 0 {
+        println!("already converged.");
+        return Ok(());
+    }
+    if dry_run {
+        println!("dry-run: {mutating} mutating action(s) planned; no changes made.");
+        return Ok(());
+    }
+    if mutating > 0
+        && !yes
+        && interactive
+        && !confirm_prompt(&format!("Apply {mutating} planned action(s)?"))?
+    {
+        println!("sync cancelled.");
+        return Ok(());
+    }
+
+    let elev_opts = WorkerClientOptions {
+        repo_dir: repo_dir.to_path_buf(),
+        home_dir: home_dir.to_path_buf(),
+        state_dir: state_dir.to_path_buf(),
+        machine_id: machine_id.to_string(),
+        aur_helper: resolved.aur_helper.clone(),
+        yes,
+        interactive,
+    };
+    let report = execute_plan(
+        &ctx,
+        &plan,
+        &mut ledger,
+        &state_path,
+        &providers,
+        &SyncOptions {
+            machine_id: machine_id.to_string(),
+            dry_run,
+            yes,
+            only: only.map(str::to_string),
+            is_elevated: is_process_elevated(),
+            repo_commit: git_state.commit,
+        },
+        || open_elevated_session(&elev_opts),
+    )?;
+
+    for res in &report.results {
+        match &res.outcome {
+            dmc_core::ApplyOutcome::Changed {
+                message,
+                backup_path,
+                ..
+            } => {
+                if let Some(b) = backup_path {
+                    println!("  ok  {message} (backup: {b})");
+                } else {
+                    println!("  ok  {message}");
+                }
+            }
+            dmc_core::ApplyOutcome::Unchanged { message, .. } => println!("  eq  {message}"),
+            dmc_core::ApplyOutcome::Pruned { message } => println!("  rm  {message}"),
+            dmc_core::ApplyOutcome::Skipped { message } => println!("  sk  {message}"),
+        }
+    }
+    for err in &report.errors {
+        eprintln!("  err {err}");
+    }
+    if !report.is_ok() {
+        bail!("sync finished with {} error(s)", report.errors.len());
+    }
+    Ok(())
+}
+
+fn cmd_diff(
+    runner: &dyn CommandRunner,
+    repo_dir: &Path,
+    home_dir: &Path,
+    state_dir: &Path,
+    machine_id: &str,
+    only: Option<&str>,
+) -> Result<()> {
+    let local_vars = load_local_vars(&state_dir.join("local.toml"))?;
+    let resolved = resolve_machine_from_repo(repo_dir, machine_id, None, &local_vars)?;
+    let ledger = StateLedger::load(&state_dir.join("state.json"))?;
+    let providers = default_provider_registry(None, None);
+    let ctx = ProviderContext {
+        repo_dir,
+        home_dir,
+        state_dir,
+        facts: &resolved.facts,
+        vars: &resolved.vars,
+        aur_helper: &resolved.aur_helper,
+        runner,
+        secrets: Arc::new(PlaceholderSecretResolver),
+        yes: false,
+        dry_run: true,
+        interactive: false,
+        read_only: true,
+    };
+    let plan = build_plan(&ctx, &resolved, &ledger, &providers, only)?;
+    print_plan(&plan);
+    Ok(())
+}
+
+fn cmd_status(
+    runner: &dyn CommandRunner,
+    repo_dir: &Path,
+    home_dir: &Path,
+    state_dir: &Path,
+    configured_machine: Option<&str>,
+    format: StatusFormat,
+) -> Result<()> {
+    let git_state = git_ops::inspect_git(runner, repo_dir);
+    let ledger = StateLedger::load(&state_dir.join("state.json")).unwrap_or_default();
+    let mut errors = Vec::new();
+    let mut pending_actions = 0;
+    let mut orphan_count = 0;
+    let mut drifted_dotfiles = 0;
+
+    if let Some(machine_id) = configured_machine {
+        match load_local_vars(&state_dir.join("local.toml")).and_then(|local_vars| {
+            resolve_machine_from_repo(repo_dir, machine_id, None, &local_vars)
+        }) {
+            Ok(resolved) => {
+                let providers = default_provider_registry(None, None);
+                let ctx = ProviderContext {
+                    repo_dir,
+                    home_dir,
+                    state_dir,
+                    facts: &resolved.facts,
+                    vars: &resolved.vars,
+                    aur_helper: &resolved.aur_helper,
+                    runner,
+                    secrets: Arc::new(PlaceholderSecretResolver),
+                    yes: false,
+                    dry_run: true,
+                    interactive: false,
+                    read_only: true,
+                };
+                match build_plan(&ctx, &resolved, &ledger, &providers, None) {
+                    Ok(plan) => {
+                        pending_actions = plan.mutating_count();
+                        orphan_count = plan.orphan_count();
+                        drifted_dotfiles = plan.drifted_dotfile_count();
+                    }
+                    Err(err) => errors.push(err.to_string()),
+                }
+            }
+            Err(err) => errors.push(err.to_string()),
+        }
+    }
+
+    let (state, summary) = if !errors.is_empty() {
+        (SyncHealth::Error, errors[0].clone())
+    } else if configured_machine.is_none() || !repo_dir.exists() {
+        (
+            SyncHealth::Unknown,
+            "not initialized (run `dmc init`)".to_string(),
+        )
+    } else if pending_actions > 0 {
+        (
+            SyncHealth::Drift,
+            format!("{pending_actions} pending action(s), {orphan_count} orphan(s)"),
+        )
+    } else if git_state.behind_commits > 0 {
+        (
+            SyncHealth::Behind,
+            format!("behind remote by {} commit(s)", git_state.behind_commits),
+        )
+    } else if git_state.dirty {
+        (
+            SyncHealth::Dirty,
+            "local config repository has uncommitted edits".to_string(),
+        )
+    } else {
+        (SyncHealth::Converged, "converged".to_string())
+    };
+
+    let status = SyncStatus {
+        state,
+        machine_id: configured_machine.map(str::to_string),
+        repo_dir: Some(repo_dir.display().to_string()),
+        repo_commit: git_state.commit,
+        repo_dirty: git_state.dirty,
+        behind_commits: git_state.behind_commits,
+        pending_actions,
+        orphan_count,
+        drifted_dotfiles,
+        last_sync_at: ledger.last_sync_at,
+        checked_at: Utc::now(),
+        summary,
+        errors,
+    };
+
+    match format {
+        StatusFormat::Human => println!("{}", status.format_human()),
+        StatusFormat::Json => println!("{}", serde_json::to_string_pretty(&status)?),
+        StatusFormat::Waybar => println!("{}", status.format_waybar()),
+        StatusFormat::Prompt => {
+            let p = status.format_prompt();
+            if !p.is_empty() {
+                println!("{p}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_edit(
+    runner: &dyn CommandRunner,
+    repo_dir: &Path,
+    home_dir: &Path,
+    state_dir: &Path,
+    machine_id: &str,
+    path: &str,
+    interactive: bool,
+) -> Result<()> {
+    let local_vars = load_local_vars(&state_dir.join("local.toml"))?;
+    let resolved = resolve_machine_from_repo(repo_dir, machine_id, None, &local_vars)?;
+    let norm = normalize_target_path(path)?;
+    let id = ResourceId::new("dotfile", &norm);
+    let Some(DesiredResource::Dotfile(df)) =
+        resolved.resources.iter().find(|r| r.resource_id() == id)
+    else {
+        bail!("managed dotfile '{norm}' not found for machine '{machine_id}'");
+    };
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| {
+            if cfg!(windows) {
+                "notepad".to_string()
+            } else {
+                "vi".to_string()
+            }
+        });
+    let status = Command::new(&editor)
+        .arg(&df.source_path)
+        .status()
+        .with_context(|| format!("failed to launch editor '{editor}'"))?;
+    if !status.success() {
+        bail!("editor exited with non-zero status");
+    }
+    if interactive && confirm_prompt("Apply updated dotfile now?")? {
+        cmd_sync(
+            runner,
+            repo_dir,
+            home_dir,
+            state_dir,
+            machine_id,
+            false,
+            false,
+            Some("dotfile"),
+            interactive,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_upgrade(
+    runner: &dyn CommandRunner,
+    repo_dir: &Path,
+    home_dir: &Path,
+    state_dir: &Path,
+    machine_id: &str,
+    yes: bool,
+    only: Option<&str>,
+    interactive: bool,
+) -> Result<()> {
+    let local_vars = load_local_vars(&state_dir.join("local.toml"))?;
+    let resolved = resolve_machine_from_repo(repo_dir, machine_id, None, &local_vars)?;
+    let providers = default_provider_registry(None, None);
+    let ctx = ProviderContext {
+        repo_dir,
+        home_dir,
+        state_dir,
+        facts: &resolved.facts,
+        vars: &resolved.vars,
+        aur_helper: &resolved.aur_helper,
+        runner,
+        secrets: Arc::new(PlaceholderSecretResolver),
+        yes,
+        dry_run: false,
+        interactive,
+        read_only: false,
+    };
+
+    let mut session: Option<Box<dyn dmc_core::ElevationSession>> = None;
+    let elevated_providers = ["pacman", "choco"];
+    let order = ["pacman", "aur", "winget", "scoop", "choco"];
+    for pname in order {
+        if let Some(filter) = only
+            && filter != pname
+        {
+            continue;
+        }
+        let Some(provider) = providers.get(pname) else {
+            continue;
+        };
+        if runner
+            .which(if pname == "aur" {
+                &resolved.aur_helper
+            } else {
+                pname
+            })
+            .is_none()
+        {
+            continue;
+        }
+        if elevated_providers.contains(&pname) && !is_process_elevated() {
+            if session.is_none() {
+                session = Some(open_elevated_session(&WorkerClientOptions {
+                    repo_dir: repo_dir.to_path_buf(),
+                    home_dir: home_dir.to_path_buf(),
+                    state_dir: state_dir.to_path_buf(),
+                    machine_id: machine_id.to_string(),
+                    aur_helper: resolved.aur_helper.clone(),
+                    yes,
+                    interactive,
+                })?);
+            }
+            let resp = session
+                .as_mut()
+                .unwrap()
+                .execute(&dmc_core::WorkerRequest::Upgrade {
+                    provider: pname.to_string(),
+                    yes,
+                })?;
+            match resp {
+                dmc_core::WorkerResponse::Completed { outcome } => match *outcome {
+                    dmc_core::ApplyOutcome::Unchanged { message, .. }
+                    | dmc_core::ApplyOutcome::Changed { message, .. } => println!("ok: {message}"),
+                    _ => {}
+                },
+                dmc_core::WorkerResponse::Error { message } => {
+                    bail!("{pname} upgrade failed: {message}")
+                }
+                dmc_core::WorkerResponse::Ack => {}
+            }
+        } else if let Some(msg) = provider.upgrade(&ctx)? {
+            println!("ok: {msg}");
+        }
+    }
+    if let Some(mut sess) = session {
+        let _ = sess.shutdown();
+    }
+    Ok(())
+}
+
+fn cmd_doctor(
+    runner: &dyn CommandRunner,
+    repo_dir: &Path,
+    home_dir: &Path,
+    state_dir: &Path,
+    configured_machine: Option<&str>,
+) -> Result<()> {
+    println!(
+        "repo dir: {} (exists: {})",
+        repo_dir.display(),
+        repo_dir.exists()
+    );
+    println!("state dir: {}", state_dir.display());
+    println!("machine: {}", configured_machine.unwrap_or("<not set>"));
+    println!(
+        "git: {}",
+        if runner.which("git").is_some() {
+            "found"
+        } else {
+            "MISSING"
+        }
+    );
+    if is_process_elevated() {
+        println!("elevation: WARNING (running dmc elevated; run as normal user per ADR 0005)");
+    } else {
+        println!("elevation: unprivileged (ok)");
+    }
+
+    let state_path = state_dir.join("state.json");
+    match StateLedger::load(&state_path) {
+        Ok(ledger) => println!(
+            "state ledger: ok ({} tracked resource(s))",
+            ledger.resources.len()
+        ),
+        Err(err) => println!("state ledger: ERROR ({err})"),
+    }
+
+    if repo_dir.exists() {
+        let v = validate_repo(repo_dir, &ValidationOptions::default());
+        println!(
+            "validate: {} ({} error(s), {} warning(s))",
+            if v.is_ok() { "ok" } else { "ERROR" },
+            v.error_count(),
+            v.warning_count()
+        );
+    }
+
+    let facts = MachineFacts::detect(configured_machine.unwrap_or("doctor"), Vec::new());
+    let vars = facts.to_vars_map();
+    let ctx = ProviderContext {
+        repo_dir,
+        home_dir,
+        state_dir,
+        facts: &facts,
+        vars: &vars,
+        aur_helper: "paru",
+        runner,
+        secrets: Arc::new(PlaceholderSecretResolver),
+        yes: false,
+        dry_run: true,
+        interactive: false,
+        read_only: true,
+    };
+    let providers = default_provider_registry(None, None);
+    for provider in providers.values() {
+        let h = provider.health_check(&ctx);
+        println!(
+            "provider {}: {} ({})",
+            h.provider,
+            if h.available {
+                "available"
+            } else {
+                "unavailable"
+            },
+            h.detail
+        );
+    }
+    Ok(())
+}
+
+fn print_plan(plan: &SyncPlan) {
+    for item in &plan.items {
+        let a = item.action();
+        if a.kind == PlannedActionKind::Noop {
+            continue;
+        }
+        let elev = if a.elevated { " [elevated]" } else { "" };
+        println!(
+            "{} {}{} — {}",
+            a.kind.symbol(),
+            a.resource_id,
+            elev,
+            a.reason
+        );
+        if let Some(diff) = &a.diff {
+            println!("{diff}");
+        }
+    }
+    for skipped in &plan.skipped_pre_existing_orphans {
+        println!("  keep {skipped} (pre-existing, never pruned)");
+    }
+}
+
+fn confirm_prompt(question: &str) -> Result<bool> {
+    eprint!("{question} [y/N]: ");
+    io::stderr().flush()?;
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line)? == 0 {
+        return Ok(false);
+    }
+    let ans = line.trim().to_ascii_lowercase();
+    Ok(ans == "y" || ans == "yes")
+}

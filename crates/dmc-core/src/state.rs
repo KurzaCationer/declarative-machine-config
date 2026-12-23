@@ -142,7 +142,11 @@ impl StateLedger {
         self.save_atomic(path)
     }
 
-    pub fn remove_and_save(&mut self, path: &Path, key: &ResourceId) -> Result<Option<LedgerEntry>> {
+    pub fn remove_and_save(
+        &mut self,
+        path: &Path,
+        key: &ResourceId,
+    ) -> Result<Option<LedgerEntry>> {
         let removed = self.resources.remove(key);
         self.save_atomic(path)?;
         Ok(removed)

@@ -40,7 +40,8 @@ impl ChocoProvider {
         let approved = if ctx.yes {
             true
         } else {
-            self.prompter.confirm_bootstrap("choco", CHOCO_BOOTSTRAP_CMD)?
+            self.prompter
+                .confirm_bootstrap("choco", CHOCO_BOOTSTRAP_CMD)?
         };
         if !approved {
             return Err(declined_bootstrap_error("choco", CHOCO_BOOTSTRAP_CMD));

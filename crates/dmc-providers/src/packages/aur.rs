@@ -114,7 +114,9 @@ impl Provider for AurProvider {
         } else {
             ctx.aur_helper
         };
-        let out = ctx.runner.run(&CommandSpec::new(query_tool, ["-Q", &pkg]))?;
+        let out = ctx
+            .runner
+            .run(&CommandSpec::new(query_tool, ["-Q", &pkg]))?;
         if out.success() {
             if ledger_entry.is_some() {
                 Ok(InspectState::PresentMatching {
@@ -183,9 +185,9 @@ impl Provider for AurProvider {
         }
         args.push(&pkg);
 
-        let out = ctx.runner.run(
-            &CommandSpec::new(&helper, args).interactive(!ctx.yes && ctx.interactive),
-        )?;
+        let out = ctx
+            .runner
+            .run(&CommandSpec::new(&helper, args).interactive(!ctx.yes && ctx.interactive))?;
         if !out.success() {
             return Err(CoreError::Provider {
                 provider: "aur".to_string(),
@@ -211,9 +213,9 @@ impl Provider for AurProvider {
             args.push("--noconfirm");
         }
         args.push(&entry.id);
-        let out = ctx.runner.run(
-            &CommandSpec::new(helper, args).interactive(!ctx.yes && ctx.interactive),
-        )?;
+        let out = ctx
+            .runner
+            .run(&CommandSpec::new(helper, args).interactive(!ctx.yes && ctx.interactive))?;
         if !out.success() {
             return Err(CoreError::Provider {
                 provider: "aur".to_string(),
@@ -235,9 +237,9 @@ impl Provider for AurProvider {
         if ctx.yes {
             args.push("--noconfirm");
         }
-        let out = ctx.runner.run(
-            &CommandSpec::new(helper, args).interactive(!ctx.yes && ctx.interactive),
-        )?;
+        let out = ctx
+            .runner
+            .run(&CommandSpec::new(helper, args).interactive(!ctx.yes && ctx.interactive))?;
         if !out.success() {
             return Err(CoreError::Provider {
                 provider: "aur".to_string(),
