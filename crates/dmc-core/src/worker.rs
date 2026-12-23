@@ -3,7 +3,7 @@ use std::io::{BufRead, Write};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
-use crate::model::DesiredResource;
+use crate::model::{DesiredHook, DesiredResource};
 use crate::provider::{ApplyOutcome, PlannedAction};
 use crate::state::LedgerEntry;
 
@@ -22,6 +22,10 @@ pub enum WorkerRequest {
     },
     Prune {
         ledger_entry: Box<LedgerEntry>,
+        yes: bool,
+    },
+    RunHook {
+        hook: Box<DesiredHook>,
         yes: bool,
     },
     Upgrade {
