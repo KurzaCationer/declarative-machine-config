@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use dmc_core::model::{
     DesiredEnvVar, DesiredPathEntry, DesiredResource, ExecutionPhase, Provenance,
@@ -11,7 +12,9 @@ use dmc_core::provider::{
 use dmc_core::state::{LocalStateEntry, hash_bytes};
 use dmc_core::{CoreError, OsScope, Result};
 
-use super::registry::{add_reg_value, delete_reg_value, query_reg_value};
+use super::registry::{
+    RegistryData, WindowsRegistryBackend, default_registry_backend, parse_registry_data,
+};
 use crate::dotfiles::{save_backup_with_mode, write_atomic_file_with_mode};
 
 const WIN_USER_ENV_KEY: &str = r"HKCU\Environment";
@@ -112,17 +115,35 @@ fn format_env_dropin(name: &str, value: &str) -> String {
 ///
 /// - Windows (`facts.os == "windows"`): `HKCU\Environment` (user) or `HKLM\...\Environment` (machine, elevated).
 /// - Linux/Unix: `~/.config/environment.d/50-dmc-<name>.conf` (user) or `/etc/environment.d/50-dmc-<name>.conf` (machine, elevated).
-#[derive(Default)]
 pub struct EnvVarProvider {
     suppress_broadcast: bool,
     etc_root: Option<PathBuf>,
+    backend: Arc<dyn WindowsRegistryBackend>,
+}
+
+impl Default for EnvVarProvider {
+    fn default() -> Self {
+        Self {
+            suppress_broadcast: false,
+            etc_root: None,
+            backend: default_registry_backend(),
+        }
+    }
 }
 
 impl EnvVarProvider {
     pub fn for_test(etc_root: Option<PathBuf>) -> Self {
+        Self::for_test_with_backend(etc_root, default_registry_backend())
+    }
+
+    pub fn for_test_with_backend(
+        etc_root: Option<PathBuf>,
+        backend: Arc<dyn WindowsRegistryBackend>,
+    ) -> Self {
         Self {
             suppress_broadcast: true,
             etc_root,
+            backend,
         }
     }
 }
@@ -170,13 +191,13 @@ impl Provider for EnvVarProvider {
         };
 
         if ctx.facts.os == "windows" {
-            if ctx.runner.which("reg").is_none() {
+            if !self.backend.is_available() {
                 return Ok(InspectState::Absent);
             }
             let key = win_env_key(env.scope);
-            return match query_reg_value(ctx.runner, key, &env.name)? {
+            return match self.backend.read_value(key, &env.name)? {
                 None => Ok(InspectState::Absent),
-                Some(live) if live.raw_data == env.value => {
+                Some(live) if live.display_value() == env.value => {
                     if local_state_entry.is_some() {
                         Ok(InspectState::PresentMatching {
                             content_hash: None,
@@ -191,7 +212,7 @@ impl Provider for EnvVarProvider {
                 }
                 Some(live) => Ok(InspectState::PresentDrifted {
                     content_hash: None,
-                    diff: Some(format!("{} -> {}", live.raw_data, env.value)),
+                    diff: Some(format!("{} -> {}", live.display_value(), env.value)),
                     reason: "environment variable value differs".to_string(),
                     metadata: BTreeMap::new(),
                 }),
@@ -284,7 +305,6 @@ impl Provider for EnvVarProvider {
                 message: "expected env_var resource".into(),
             });
         };
-        let elevated = env.scope.is_privileged();
         let mut entry =
             LocalStateEntry::new("os-env", env.canonical_item_id(), Provenance::Installed);
         entry.metadata.insert(
@@ -297,12 +317,14 @@ impl Provider for EnvVarProvider {
 
         if ctx.facts.os == "windows" {
             let key = win_env_key(env.scope);
-            let live_before = query_reg_value(ctx.runner, key, &env.name)?;
-            let reg_type = live_before
-                .as_ref()
-                .map(|l| l.reg_type.as_str())
-                .unwrap_or("REG_SZ");
-            add_reg_value(ctx.runner, key, &env.name, reg_type, &env.value, elevated)?;
+            let live_before = self.backend.read_value(key, &env.name)?;
+            let desired_data = match live_before.as_ref() {
+                Some(RegistryData::ExpandString(_)) => {
+                    RegistryData::ExpandString(env.value.clone())
+                }
+                _ => RegistryData::String(env.value.clone()),
+            };
+            self.backend.write_value(key, &env.name, &desired_data)?;
             broadcast_env_change(!self.suppress_broadcast);
 
             let (provenance, prior, prior_modified) = if let Some(prev) = local_state_entry
@@ -319,8 +341,8 @@ impl Provider for EnvVarProvider {
                     Provenance::PreExisting,
                     serde_json::json!({
                         "existed": true,
-                        "reg_type": before.reg_type,
-                        "raw_data": before.raw_data,
+                        "reg_type": before.reg_type_name(),
+                        "raw_data": before.display_value(),
                     }),
                     true,
                 )
@@ -445,9 +467,10 @@ impl Provider for EnvVarProvider {
                     .and_then(|v| v.as_str())
                     .unwrap_or("REG_SZ");
                 let raw_data = p.get("raw_data").and_then(|v| v.as_str()).unwrap_or("");
-                add_reg_value(ctx.runner, key, name, reg_type, raw_data, elevated)?;
+                let data = parse_registry_data(reg_type, raw_data)?;
+                self.backend.write_value(key, name, &data)?;
             } else {
-                delete_reg_value(ctx.runner, key, name, elevated)?;
+                self.backend.delete_value(key, name)?;
             }
             broadcast_env_change(!self.suppress_broadcast);
             return Ok(ApplyOutcome::Pruned {
@@ -484,14 +507,14 @@ impl Provider for EnvVarProvider {
 
     fn health_check(&self, ctx: &ProviderContext<'_>) -> ProviderHealth {
         if ctx.facts.os == "windows" {
-            let available = ctx.runner.which("reg").is_some();
+            let available = self.backend.is_available();
             ProviderHealth {
                 provider: "os-env".to_string(),
                 available,
                 detail: if available {
-                    "reg.exe ready for HKCU/HKLM Environment".to_string()
+                    "native Win32 Registry API ready for HKCU/HKLM Environment".to_string()
                 } else {
-                    "reg.exe not found".to_string()
+                    "native Win32 Registry API unavailable".to_string()
                 },
             }
         } else {
@@ -521,17 +544,35 @@ fn norm_win_path_entry(s: &str) -> String {
 }
 
 /// Reversible User/Machine `PATH` entry Provider (Phase 5).
-#[derive(Default)]
 pub struct PathEntryProvider {
     suppress_broadcast: bool,
     etc_root: Option<PathBuf>,
+    backend: Arc<dyn WindowsRegistryBackend>,
+}
+
+impl Default for PathEntryProvider {
+    fn default() -> Self {
+        Self {
+            suppress_broadcast: false,
+            etc_root: None,
+            backend: default_registry_backend(),
+        }
+    }
 }
 
 impl PathEntryProvider {
     pub fn for_test(etc_root: Option<PathBuf>) -> Self {
+        Self::for_test_with_backend(etc_root, default_registry_backend())
+    }
+
+    pub fn for_test_with_backend(
+        etc_root: Option<PathBuf>,
+        backend: Arc<dyn WindowsRegistryBackend>,
+    ) -> Self {
         Self {
             suppress_broadcast: true,
             etc_root,
+            backend,
         }
     }
 }
@@ -571,14 +612,14 @@ impl Provider for PathEntryProvider {
         };
 
         if ctx.facts.os == "windows" {
-            if ctx.runner.which("reg").is_none() {
+            if !self.backend.is_available() {
                 return Ok(InspectState::Absent);
             }
             let key = win_env_key(p.scope);
-            let live = query_reg_value(ctx.runner, key, "Path")?;
+            let live = self.backend.read_value(key, "Path")?;
             let entries = live
                 .as_ref()
-                .map(|l| split_win_path(&l.raw_data))
+                .map(|l| split_win_path(&l.display_value()))
                 .unwrap_or_default();
             let want = norm_win_path_entry(&p.entry);
             let present = entries.iter().any(|e| norm_win_path_entry(e) == want);
@@ -681,7 +722,6 @@ impl Provider for PathEntryProvider {
                 message: "expected path_entry resource".into(),
             });
         };
-        let elevated = p.scope.is_privileged();
         let provenance = local_state_entry
             .map(|e| e.provenance)
             .unwrap_or(Provenance::Installed);
@@ -696,20 +736,20 @@ impl Provider for PathEntryProvider {
 
         if ctx.facts.os == "windows" {
             let key = win_env_key(p.scope);
-            let live = query_reg_value(ctx.runner, key, "Path")?;
-            let reg_type = live
-                .as_ref()
-                .map(|l| l.reg_type.as_str())
-                .unwrap_or("REG_EXPAND_SZ");
+            let live = self.backend.read_value(key, "Path")?;
             let mut entries = live
                 .as_ref()
-                .map(|l| split_win_path(&l.raw_data))
+                .map(|l| split_win_path(&l.display_value()))
                 .unwrap_or_default();
             let want = norm_win_path_entry(&p.entry);
             if !entries.iter().any(|e| norm_win_path_entry(e) == want) {
                 entries.push(p.entry.clone());
                 let joined = entries.join(";");
-                add_reg_value(ctx.runner, key, "Path", reg_type, &joined, elevated)?;
+                let data = match live.as_ref() {
+                    Some(RegistryData::String(_)) => RegistryData::String(joined),
+                    _ => RegistryData::ExpandString(joined),
+                };
+                self.backend.write_value(key, "Path", &data)?;
                 broadcast_env_change(!self.suppress_broadcast);
             }
             entry.metadata.insert(
@@ -772,13 +812,17 @@ impl Provider for PathEntryProvider {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let want = norm_win_path_entry(target_entry);
-            if let Some(live) = query_reg_value(ctx.runner, key, "Path")? {
-                let filtered: Vec<String> = split_win_path(&live.raw_data)
+            if let Some(live) = self.backend.read_value(key, "Path")? {
+                let filtered: Vec<String> = split_win_path(&live.display_value())
                     .into_iter()
                     .filter(|e| norm_win_path_entry(e) != want)
                     .collect();
                 let joined = filtered.join(";");
-                add_reg_value(ctx.runner, key, "Path", &live.reg_type, &joined, elevated)?;
+                let data = match live {
+                    RegistryData::String(_) => RegistryData::String(joined),
+                    _ => RegistryData::ExpandString(joined),
+                };
+                self.backend.write_value(key, "Path", &data)?;
                 broadcast_env_change(!self.suppress_broadcast);
             }
             return Ok(ApplyOutcome::Pruned {
@@ -799,14 +843,14 @@ impl Provider for PathEntryProvider {
 
     fn health_check(&self, ctx: &ProviderContext<'_>) -> ProviderHealth {
         if ctx.facts.os == "windows" {
-            let available = ctx.runner.which("reg").is_some();
+            let available = self.backend.is_available();
             ProviderHealth {
                 provider: "os-path".to_string(),
                 available,
                 detail: if available {
-                    "reg.exe ready for User/Machine PATH".to_string()
+                    "native Win32 Registry API ready for User/Machine PATH".to_string()
                 } else {
-                    "reg.exe not found".to_string()
+                    "native Win32 Registry API unavailable".to_string()
                 },
             }
         } else {

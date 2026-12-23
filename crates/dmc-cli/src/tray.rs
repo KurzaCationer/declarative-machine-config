@@ -378,7 +378,7 @@ pub fn run_tray(ctx: TrayContext) -> Result<()> {
     {
         let _ = ctx;
         anyhow::bail!(
-            "native tray icon is currently supported on Windows 11 and Linux (StatusNotifierItem); use `dmc status` or `dmc monitor`"
+            "native tray icon is currently supported on Windows 11 and Linux (StatusNotifierItem); use `dmc status` or `dmc tray check`"
         )
     }
 }
@@ -856,6 +856,11 @@ mod windows_tray {
     }
 
     pub fn run(ctx: TrayContext) -> Result<()> {
+        // Detach the console window when launched from the Windows Startup shortcut
+        // so the tray runs cleanly in the background without leaving a visible terminal open.
+        unsafe {
+            windows_sys::Win32::System::Console::FreeConsole();
+        }
         let runner = SystemCommandRunner::default();
         let initial_view = ctx.refresh_view(&runner, false)?;
         let shared_view = Arc::new(Mutex::new(initial_view));

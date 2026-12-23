@@ -17,7 +17,8 @@ pub use elevation::{
 };
 pub use filesystem::{DirectoryProvider, GitRepoProvider};
 pub use os::{
-    EnvVarProvider, EtcFileProvider, PathEntryProvider, SystemdProvider, WindowsRegistryProvider,
+    EnvVarProvider, EtcFileProvider, InMemoryWindowsRegistry, PathEntryProvider, RegistryData,
+    SystemdProvider, WindowsRegistryBackend, WindowsRegistryProvider,
 };
 pub use packages::{
     AptProvider, AurProvider, BootstrapPrompter, BrewProvider, ChocoProvider,

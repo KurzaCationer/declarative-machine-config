@@ -75,8 +75,8 @@ Every **Sync** executes in seven deterministic phases:
 - **Arch `pacman`**: Prunes **Orphans** with `pacman -Rs` (never `-Rsc`). `dmc sync` is strictly convergent and never executes partial upgrades (`pacman -Sy <pkg>` without `-u`); if a DB refresh is required to install a missing package, prompt/perform a safe full `-Syu`. Routine package updates live in `dmc upgrade`.
 - **Arch AUR (`paru` / `yay`)**: Configurable helper; interactive builds by default unless `--yes` is passed.
 - **Windows `winget`**: Always matches and tracks by exact ID (`--exact --id <Id>`), defaulting to `--silent --accept-package-agreements --accept-source-agreements` with opt-in `interactive = true` per package.
-- **Windows `scoop` & `choco`**: Declarative Scoop buckets (user-space) and Chocolatey (elevated batch) for compatibility.
-- **Bootstrapping missing package managers**: When a **Machine** declares a missing package manager (`paru`/`yay`, `scoop`, `choco`), prompt before bootstrapping. If the user declines during `init`, cancel cleanly and instruct them to re-run the bootstrap URL command when ready.
+- **Windows `scoop` & `choco`**: Optional compatibility **Providers**; never auto-bootstrapped, and omitted from `dmc doctor` unless installed on `PATH` or declared in the active **Machine** manifest (see [ADR 0006](./adr/0006-unsigned-windows-hardening-and-tray-only-autostart.md)).
+- **Bootstrapping missing package managers**: When a **Machine** declares a missing Arch AUR helper (`paru`/`yay`), prompt before bootstrapping. If the user declines during `init`, cancel cleanly and instruct them to re-run the bootstrap URL command when ready. `scoop` and `choco` fail neutrally only if declared in config and missing on `PATH`.
 - **Dotfiles**:
   - Copy/render by default; opt-in `mode = "symlink"` for static, non-templated paths.
   - Native **Drift** tracking via rendered content hashes in **Local State**.
@@ -107,15 +107,17 @@ Every **Sync** executes in seven deterministic phases:
 | `dmc edit <path>` | Open backing source file or `.tmpl` in `$EDITOR` and offer to apply |
 | `dmc validate [--strict]` | Offline full-repo validation (local, pre-commit, and CI) |
 | `dmc upgrade` | Explicit native package upgrades across configured **Providers** |
-| `dmc tray` | Run the native desktop status tray icon |
+| `dmc tray [--once] [install\|uninstall\|check\|status\|pause\|resume\|render]` | Run the native desktop status tray icon and manage background **Drift** checks |
 | `dmc doctor` | Check **Provider** health, `pass-cli` auth, elevation, and **Local State** integrity |
 | `dmc repo-path` / `dmc git <args>` | Print local **State Repository** path / passthrough git commands in repo |
 | `dmc self-update` | Checksum-verified binary update from GitHub Releases |
 
 ### Out-of-Sync Indicator
 
-- Read-only background **Drift** check runs on login, every 15 minutes (configurable), and immediately after `sync`/`capture`.
+- Read-only background **Drift** checks run on login, every 15 minutes (configurable), and immediately after `sync`/`capture`.
 - Strictly non-interactive: never invokes `sudo`, UAC, or `pass-cli` (secret-bearing templates track drift via template source/vars hashes and file metadata).
+- On Windows 11, `dmc tray install` creates only a Startup-folder shortcut (`dmc-tray.lnk` via COM `IShellLinkW` with `SW_SHOWMINNOACTIVE`; `dmc tray` calls `FreeConsole()`)—no Task Scheduler or `schtasks.exe`—so background checks run exclusively inside `dmc tray` (see [ADR 0006](./adr/0006-unsigned-windows-hardening-and-tray-only-autostart.md)).
+- On Arch Linux, `dmc tray install` configures both XDG autostart (`dmc-tray.desktop`) and `systemd --user` `dmc-drift-check.{service,timer}`.
 - Native desktop tray icon (`dmc tray` — Win32 on Windows 11, pure-Rust D-Bus `StatusNotifierItem` on Arch Linux; see [ADR 0004](./adr/0004-readonly-drift-monitor-and-native-tray.md)) shows converged vs. `behind`/`dirty`/`error` states with tooltip summary and actions (`Open Terminal & Sync`, `Show Diff`, `Check Now`, `Pause Checks`).
 
 ---

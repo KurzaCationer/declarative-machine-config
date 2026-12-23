@@ -74,18 +74,43 @@ brew = ["jq"]
     let updated = std::fs::read_to_string(repo.join("profiles/tier2/profile.toml")).unwrap();
     assert!(updated.contains("\"curl\""));
 
-    dmc_cmd(&repo, &state)
+    let empty_bin = tmp.path().join("empty-bin");
+    std::fs::create_dir_all(&empty_bin).unwrap();
+    let doctor_out = dmc_cmd(&repo, &state)
+        .env("PATH", &empty_bin)
         .args(["--machine", "t2", "doctor"])
         .assert()
         .success()
         .stdout(predicate::str::contains("provider apt:"))
         .stdout(predicate::str::contains("provider dnf:"))
         .stdout(predicate::str::contains("provider flatpak:"))
-        .stdout(predicate::str::contains("provider brew:"));
+        .stdout(predicate::str::contains("provider brew:"))
+        .get_output()
+        .stdout
+        .clone();
+    // Without scoop/choco installed or declared, doctor must omit them completely.
+    let doctor_text = String::from_utf8_lossy(&doctor_out);
+    assert!(!doctor_text.contains("provider scoop:"));
+    assert!(!doctor_text.contains("provider scoop-bucket:"));
+    assert!(!doctor_text.contains("provider choco:"));
+
+    // Declaring scoop/choco makes them visible in doctor even when not installed.
+    std::fs::write(
+        repo.join("machines/t2.toml"),
+        "id = \"t2\"\nos = \"windows\"\nprofiles = [\"tier2\"]\n[packages]\nscoop = [\"ripgrep\"]\nchoco = [\"7zip\"]\n",
+    )
+    .unwrap();
+    dmc_cmd(&repo, &state)
+        .env("PATH", &empty_bin)
+        .args(["--machine", "t2", "doctor"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("provider scoop:"))
+        .stdout(predicate::str::contains("provider choco:"));
 }
 
 #[test]
-fn monitor_check_pause_resume_render_and_tray_once_contract() {
+fn tray_check_pause_resume_render_and_once_contract() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     let state = tmp.path().join("state");
@@ -95,44 +120,47 @@ fn monitor_check_pause_resume_render_and_tray_once_contract() {
         .assert()
         .success();
 
-    // Render Linux & Windows scheduler configs on any host OS.
+    // Old top-level `dmc monitor` command is removed.
+    dmc_cmd(&repo, &state)
+        .args(["monitor", "status"])
+        .assert()
+        .failure();
+
+    // Render Linux & Windows autostart configs on any host OS.
     dmc_cmd(&repo, &state)
         .args([
-            "monitor",
+            "tray",
             "render",
             "--target",
             "linux",
             "--interval-minutes",
             "15",
-            "--with-tray",
         ])
         .assert()
         .success()
         .stdout(predicate::str::contains("OnUnitActiveSec=15min"))
+        .stdout(predicate::str::contains("tray check --if-unpaused"))
         .stdout(predicate::str::contains("dmc-drift-check.timer"))
         .stdout(predicate::str::contains("dmc-tray.desktop"));
 
     dmc_cmd(&repo, &state)
         .args([
-            "monitor",
+            "tray",
             "render",
             "--target",
             "windows",
             "--interval-minutes",
             "15",
-            "--with-tray",
         ])
         .assert()
         .success()
-        .stdout(predicate::str::contains("<LogonTrigger>"))
-        .stdout(predicate::str::contains("<Interval>PT15M</Interval>"))
-        .stdout(predicate::str::contains(
-            "<RunLevel>LeastPrivilege</RunLevel>",
-        ));
+        .stdout(predicate::str::contains("dmc-tray.lnk"))
+        .stdout(predicate::str::contains("SW_SHOWMINNOACTIVE"))
+        .stdout(predicate::str::contains("LogonTrigger").not());
 
     // Read-only check persists status.json conforming to SyncStatus.
     let check_out = dmc_cmd(&repo, &state)
-        .args(["monitor", "check", "--format", "json"])
+        .args(["tray", "check", "--format", "json"])
         .assert()
         .success()
         .get_output()
@@ -146,11 +174,11 @@ fn monitor_check_pause_resume_render_and_tray_once_contract() {
 
     // Pause causes --if-unpaused check to skip; resume re-enables.
     dmc_cmd(&repo, &state)
-        .args(["monitor", "pause"])
+        .args(["tray", "pause"])
         .assert()
         .success();
     dmc_cmd(&repo, &state)
-        .args(["monitor", "check", "--if-unpaused"])
+        .args(["tray", "check", "--if-unpaused"])
         .assert()
         .success()
         .stdout(predicate::str::contains("paused"));
@@ -168,8 +196,14 @@ fn monitor_check_pause_resume_render_and_tray_once_contract() {
     let actions = tray_json["actions"].as_array().unwrap();
     assert!(actions.iter().any(|v| v == "Resume Checks"));
 
+    // --once cannot be combined with a subcommand.
     dmc_cmd(&repo, &state)
-        .args(["monitor", "resume"])
+        .args(["tray", "--once", "pause"])
+        .assert()
+        .failure();
+
+    dmc_cmd(&repo, &state)
+        .args(["tray", "resume"])
         .assert()
         .success();
 }

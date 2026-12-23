@@ -212,25 +212,34 @@ if ($needInstall) {
     if (Test-Path -LiteralPath $oldExe) {
       Remove-Item -LiteralPath $oldExe -Force -ErrorAction SilentlyContinue
     }
-    $stagedExe = Join-Path $InstallDir (".dmc.tmp." + [guid]::NewGuid().ToString('N') + '.exe')
-    Copy-Item -LiteralPath $assetPath -Destination $stagedExe -Force
+    $stagedExe = Join-Path $InstallDir 'dmc.exe.new'
+    if (Test-Path -LiteralPath $stagedExe) {
+      Remove-Item -LiteralPath $stagedExe -Force -ErrorAction SilentlyContinue
+    }
+    try {
+      Copy-Item -LiteralPath $assetPath -Destination $stagedExe -Force
 
-    if (Test-Path -LiteralPath $targetExe) {
-      try {
-        Move-Item -LiteralPath $stagedExe -Destination $targetExe -Force
-      } catch {
-        # Rename-and-replace fallback when existing dmc.exe is locked/running on Windows.
-        Move-Item -LiteralPath $targetExe -Destination $oldExe -Force
+      if (Test-Path -LiteralPath $targetExe) {
         try {
           Move-Item -LiteralPath $stagedExe -Destination $targetExe -Force
         } catch {
-          Move-Item -LiteralPath $oldExe -Destination $targetExe -Force -ErrorAction SilentlyContinue
-          throw
+          # Rename-and-replace fallback when existing dmc.exe is locked/running on Windows.
+          Move-Item -LiteralPath $targetExe -Destination $oldExe -Force
+          try {
+            Move-Item -LiteralPath $stagedExe -Destination $targetExe -Force
+          } catch {
+            Move-Item -LiteralPath $oldExe -Destination $targetExe -Force -ErrorAction SilentlyContinue
+            throw
+          }
+          Remove-Item -LiteralPath $oldExe -Force -ErrorAction SilentlyContinue
         }
-        Remove-Item -LiteralPath $oldExe -Force -ErrorAction SilentlyContinue
+      } else {
+        Move-Item -LiteralPath $stagedExe -Destination $targetExe -Force
       }
-    } else {
-      Move-Item -LiteralPath $stagedExe -Destination $targetExe -Force
+    } finally {
+      if (Test-Path -LiteralPath $stagedExe) {
+        Remove-Item -LiteralPath $stagedExe -Force -ErrorAction SilentlyContinue
+      }
     }
 
     Write-Output "installed dmc $targetVer to $targetExe"

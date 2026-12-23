@@ -195,37 +195,111 @@ impl CommandRunner for SystemCommandRunner {
 }
 
 #[cfg(windows)]
-fn query_registry_path(key: &str) -> Option<String> {
-    let output = Command::new("reg")
-        .args(["query", key, "/v", "Path"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
+fn query_registry_path(
+    root: windows_sys::Win32::System::Registry::HKEY,
+    subkey: &str,
+) -> Option<String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        HKEY, KEY_QUERY_VALUE, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,
+        RegQueryValueExW,
+    };
+
+    struct KeyGuard(HKEY);
+    impl Drop for KeyGuard {
+        fn drop(&mut self) {
+            unsafe {
+                RegCloseKey(self.0);
+            }
+        }
+    }
+
+    let subkey_wide: Vec<u16> = OsStr::new(subkey)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let value_wide: Vec<u16> = OsStr::new("Path")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut hkey: HKEY = ptr::null_mut();
+    let status =
+        unsafe { RegOpenKeyExW(root, subkey_wide.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) };
+    if status != ERROR_SUCCESS {
         return None;
     }
-    parse_reg_query_path(&String::from_utf8_lossy(&output.stdout))
-}
+    let _guard = KeyGuard(hkey);
 
-#[cfg(any(windows, test))]
-fn parse_reg_query_path(stdout: &str) -> Option<String> {
-    for raw in stdout.lines() {
-        let line = raw.trim();
-        if line.len() < 4 || !line[..4].eq_ignore_ascii_case("path") {
-            continue;
-        }
-        let rest = line[4..].trim_start();
-        let Some(idx) = rest.find(char::is_whitespace) else {
-            continue;
-        };
-        let value = rest[idx..].trim();
-        if !value.is_empty() {
-            return Some(value.to_string());
-        }
+    let mut value_type: REG_VALUE_TYPE = 0;
+    let mut size: u32 = 0;
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_wide.as_ptr(),
+            ptr::null(),
+            &mut value_type,
+            ptr::null_mut(),
+            &mut size,
+        )
+    };
+    if status != ERROR_SUCCESS && status != ERROR_MORE_DATA {
+        return None;
     }
-    None
+    if value_type != REG_SZ && value_type != REG_EXPAND_SZ {
+        return None;
+    }
+    if size == 0 {
+        return None;
+    }
+
+    let mut buf = vec![0u8; size as usize];
+    loop {
+        let mut out_size = buf.len() as u32;
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_wide.as_ptr(),
+                ptr::null(),
+                &mut value_type,
+                buf.as_mut_ptr(),
+                &mut out_size,
+            )
+        };
+        if status == ERROR_MORE_DATA {
+            buf.resize(out_size as usize, 0);
+            continue;
+        }
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        buf.truncate(out_size as usize);
+        break;
+    }
+    if value_type != REG_SZ && value_type != REG_EXPAND_SZ {
+        return None;
+    }
+
+    let mut units: Vec<u16> = buf
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&chunk| u16::from_le_bytes(chunk))
+        .collect();
+    while units.last() == Some(&0) {
+        units.pop();
+    }
+    let value = String::from_utf16_lossy(&units);
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -277,10 +351,14 @@ fn merge_windows_path_segments(sources: &[&str]) -> String {
 
 #[cfg(windows)]
 fn read_refreshed_windows_path() -> Option<OsString> {
-    let machine =
-        query_registry_path(r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment")
-            .unwrap_or_default();
-    let user = query_registry_path(r"HKCU\Environment").unwrap_or_default();
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+    let machine = query_registry_path(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+    )
+    .unwrap_or_default();
+    let user = query_registry_path(HKEY_CURRENT_USER, r"Environment").unwrap_or_default();
     let current = std::env::var("PATH").unwrap_or_default();
 
     let lookup = |name: &str| {
@@ -303,13 +381,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_reg_query_expands_vars_and_deduplicates_windows_paths() {
-        let reg_out = "\r\nHKEY_CURRENT_USER\\Environment\r\n    Path    REG_EXPAND_SZ    %USERPROFILE%\\scoop\\shims;C:\\Tools\\\r\n";
-        assert_eq!(
-            parse_reg_query_path(reg_out).as_deref(),
-            Some("%USERPROFILE%\\scoop\\shims;C:\\Tools\\")
-        );
-
+    fn expands_vars_and_deduplicates_windows_paths() {
         let expanded = expand_percent_env_vars_with("%USERPROFILE%\\scoop\\shims;%MISSING%", |k| {
             if k.eq_ignore_ascii_case("USERPROFILE") {
                 Some("C:\\Users\\Alice".to_string())

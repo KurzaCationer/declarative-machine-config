@@ -2,7 +2,7 @@ use std::io::{self, Write};
 
 use dmc_core::{CoreError, Result};
 
-/// Seam for prompting before bootstrapping a missing package manager (`paru`/`yay`, `scoop`, `choco`).
+/// Seam for prompting before bootstrapping a missing package manager (e.g. `paru`/`yay`).
 pub trait BootstrapPrompter: Send + Sync {
     fn confirm_bootstrap(&self, tool: &str, command_preview: &str) -> Result<bool>;
 }

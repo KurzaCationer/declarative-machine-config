@@ -204,7 +204,7 @@ fn scoop_buckets_apps_and_choco_exact_matching_and_elevation() {
     let runner = FakeCommandRunner::new().with_binaries(["scoop", "choco"]);
     let ctx = make_ctx(&tmp, &facts, &vars, &runner, true, false);
 
-    let bucket_provider = ScoopBucketProvider::new(Arc::new(FixedBootstrap(false)));
+    let bucket_provider = ScoopBucketProvider;
     let bucket_res = DesiredResource::ScoopBucket(DesiredScoopBucket {
         name: "extras".into(),
         url: None,
@@ -225,7 +225,7 @@ fn scoop_buckets_apps_and_choco_exact_matching_and_elevation() {
     assert!(!bp.elevated);
     let _ = bucket_provider.apply(&ctx, &bucket_res, &bp, None).unwrap();
 
-    let scoop_provider = ScoopProvider::new(Arc::new(FixedBootstrap(false)));
+    let scoop_provider = ScoopProvider;
     let scoop_res = pkg(PackageProviderKind::Scoop, "git", false);
     runner.stub_exact(
         "scoop list",
@@ -237,7 +237,7 @@ fn scoop_buckets_apps_and_choco_exact_matching_and_elevation() {
         InspectState::Absent
     );
 
-    let choco_provider = ChocoProvider::new(Arc::new(FixedBootstrap(false)));
+    let choco_provider = ChocoProvider;
     let choco_res = pkg(PackageProviderKind::Choco, "7zip", false);
     assert!(choco_provider.requires_elevation(&PlannedActionKind::Create, &choco_res));
     runner.stub_exact(
@@ -252,4 +252,42 @@ fn scoop_buckets_apps_and_choco_exact_matching_and_elevation() {
     assert!(choco_provider.prune_requires_elevation(&choco_entry));
     runner.stub_exact("choco uninstall 7zip -y", CommandOutput::ok(""));
     let _ = choco_provider.prune(&ctx, &choco_entry).unwrap();
+
+    // Missing scoop/choco must fail neutrally without auto-bootstrapping or invoking PowerShell.
+    let empty_runner = FakeCommandRunner::new();
+    let empty_ctx = make_ctx(&tmp, &facts, &vars, &empty_runner, true, false);
+    let sp_plan = scoop_provider
+        .plan(&empty_ctx, &scoop_res, None, &InspectState::Absent)
+        .unwrap();
+    let sp_err = scoop_provider
+        .apply(&empty_ctx, &scoop_res, &sp_plan, None)
+        .unwrap_err();
+    assert!(
+        sp_err
+            .to_string()
+            .contains("scoop is declared in your config but not installed on PATH")
+    );
+    let bp_plan = bucket_provider
+        .plan(&empty_ctx, &bucket_res, None, &InspectState::Absent)
+        .unwrap();
+    let bp_err = bucket_provider
+        .apply(&empty_ctx, &bucket_res, &bp_plan, None)
+        .unwrap_err();
+    assert!(
+        bp_err
+            .to_string()
+            .contains("scoop is declared in your config but not installed on PATH")
+    );
+    let cp_plan = choco_provider
+        .plan(&empty_ctx, &choco_res, None, &InspectState::Absent)
+        .unwrap();
+    let cp_err = choco_provider
+        .apply(&empty_ctx, &choco_res, &cp_plan, None)
+        .unwrap_err();
+    assert!(
+        cp_err
+            .to_string()
+            .contains("choco is declared in your config but not installed on PATH")
+    );
+    assert!(empty_runner.recorded().is_empty());
 }

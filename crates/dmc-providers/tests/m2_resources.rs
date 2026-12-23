@@ -10,8 +10,9 @@ use dmc_core::{
     PlannedActionKind, Provenance, Provider, ProviderContext, RegistryValueType, ResourceOrigin,
 };
 use dmc_providers::{
-    DirectoryProvider, EnvVarProvider, EtcFileProvider, GitRepoProvider, PathEntryProvider,
-    SystemdProvider, TaskProvider, WindowsRegistryProvider,
+    DirectoryProvider, EnvVarProvider, EtcFileProvider, GitRepoProvider, InMemoryWindowsRegistry,
+    PathEntryProvider, RegistryData, SystemdProvider, TaskProvider, WindowsRegistryBackend,
+    WindowsRegistryProvider,
 };
 use tempfile::TempDir;
 
@@ -186,7 +187,8 @@ fn windows_registry_restores_prior_value_and_elevates_hklm_only() {
         Some("x86_64"),
         vec![],
     );
-    let runner = FakeCommandRunner::new().with_binaries(["reg"]);
+    let runner = FakeCommandRunner::new();
+    let registry = Arc::new(InMemoryWindowsRegistry::new());
     let ctx = make_ctx(
         tmp.path(),
         tmp.path(),
@@ -196,7 +198,8 @@ fn windows_registry_restores_prior_value_and_elevates_hklm_only() {
         &runner,
         false,
     );
-    let provider = WindowsRegistryProvider;
+    let backend: Arc<dyn WindowsRegistryBackend> = registry.clone();
+    let provider = WindowsRegistryProvider::with_backend(backend);
 
     // HKCU pre-existing modified value -> unprivileged, preserves prior across updates, restores on prune.
     let res = DesiredResource::RegistryValue(DesiredRegistryValue {
@@ -211,40 +214,37 @@ fn windows_registry_restores_prior_value_and_elevates_hklm_only() {
     });
     assert!(!provider.requires_elevation(&PlannedActionKind::Update, &res));
 
-    runner.stub_exact(
-        r"reg query HKCU\Software\App /v Theme",
-        CommandOutput::ok("\nHKEY_CURRENT_USER\\Software\\App\n    Theme    REG_SZ    light\n"),
+    registry.set(
+        r"HKCU\Software\App",
+        "Theme",
+        RegistryData::String("light".into()),
     );
     let obs = provider.inspect(&ctx, &res, None).unwrap();
     let plan = provider.plan(&ctx, &res, None, &obs).unwrap();
     assert_eq!(plan.kind, PlannedActionKind::Update);
     assert!(!plan.elevated);
 
-    runner.stub_exact(
-        r"reg query HKCU\Software\App /v Theme",
-        CommandOutput::ok("\nHKEY_CURRENT_USER\\Software\\App\n    Theme    REG_SZ    light\n"),
-    );
-    runner.stub_exact(
-        r"reg add HKCU\Software\App /v Theme /t REG_SZ /d dark /f",
-        CommandOutput::ok(""),
-    );
     let entry = match provider.apply(&ctx, &res, &plan, None).unwrap() {
         ApplyOutcome::Changed { entry: Some(e), .. } => e,
         other => panic!("unexpected: {other:?}"),
     };
+    assert_eq!(
+        registry.get(r"HKCU\Software\App", "Theme"),
+        Some(RegistryData::String("dark".into()))
+    );
     assert_eq!(entry.provenance, Provenance::PreExisting);
     assert!(provider.can_prune_pre_existing(&entry));
 
     // Pruning restores original `light` value instead of deleting it!
-    runner.stub_exact(
-        r"reg add HKCU\Software\App /v Theme /t REG_SZ /d light /f",
-        CommandOutput::ok(""),
-    );
     let prune_out = provider.prune(&ctx, &entry).unwrap();
     match prune_out {
         ApplyOutcome::Pruned { message } => assert!(message.contains("restored prior")),
         other => panic!("unexpected: {other:?}"),
     }
+    assert_eq!(
+        registry.get(r"HKCU\Software\App", "Theme"),
+        Some(RegistryData::String("light".into()))
+    );
 
     // HKLM tool-created DWORD -> elevated create and delete on prune.
     let hklm = DesiredResource::RegistryValue(DesiredRegistryValue {
@@ -258,14 +258,6 @@ fn windows_registry_restores_prior_value_and_elevates_hklm_only() {
         origin: ResourceOrigin::Profile("win".into()),
     });
     assert!(provider.requires_elevation(&PlannedActionKind::Create, &hklm));
-    runner.stub_exact(
-        r"reg query HKLM\SOFTWARE\Policy /v Enabled",
-        CommandOutput::fail(1, "not found"),
-    );
-    runner.stub_exact(
-        r"reg add HKLM\SOFTWARE\Policy /v Enabled /t REG_DWORD /d 1 /f",
-        CommandOutput::ok(""),
-    );
     let hplan = provider
         .plan(&ctx, &hklm, None, &InspectState::Absent)
         .unwrap();
@@ -274,19 +266,25 @@ fn windows_registry_restores_prior_value_and_elevates_hklm_only() {
         ApplyOutcome::Changed { entry: Some(e), .. } => e,
         other => panic!("unexpected: {other:?}"),
     };
-    assert!(provider.prune_requires_elevation(&hentry));
-    runner.stub_exact(
-        r"reg delete HKLM\SOFTWARE\Policy /v Enabled /f",
-        CommandOutput::ok(""),
+    assert_eq!(
+        registry.get(r"HKLM\SOFTWARE\Policy", "Enabled"),
+        Some(RegistryData::Dword(1))
     );
+    assert!(provider.prune_requires_elevation(&hentry));
     let _ = provider.prune(&ctx, &hentry).unwrap();
+    assert_eq!(registry.get(r"HKLM\SOFTWARE\Policy", "Enabled"), None);
+    assert!(
+        runner.recorded().is_empty(),
+        "must never spawn reg.exe subprocesses"
+    );
 }
 
 #[test]
 fn env_and_path_providers_support_windows_and_unix_reversibly() {
     let tmp = TempDir::new().unwrap();
     let vars = BTreeMap::new();
-    let runner = FakeCommandRunner::new().with_binaries(["reg"]);
+    let runner = FakeCommandRunner::new();
+    let registry = Arc::new(InMemoryWindowsRegistry::new());
 
     // Windows User Env & PATH.
     let win_facts = MachineFacts::for_validation(
@@ -305,7 +303,8 @@ fn env_and_path_providers_support_windows_and_unix_reversibly() {
         &runner,
         false,
     );
-    let env_p = EnvVarProvider::for_test(None);
+    let backend: Arc<dyn WindowsRegistryBackend> = registry.clone();
+    let env_p = EnvVarProvider::for_test_with_backend(None, Arc::clone(&backend));
     let env_res = DesiredResource::EnvVar(DesiredEnvVar {
         name: "EDITOR".into(),
         value: "nvim".into(),
@@ -313,14 +312,6 @@ fn env_and_path_providers_support_windows_and_unix_reversibly() {
         override_existing: false,
         origin: ResourceOrigin::Profile("base".into()),
     });
-    runner.stub_exact(
-        r"reg query HKCU\Environment /v EDITOR",
-        CommandOutput::fail(1, "missing"),
-    );
-    runner.stub_exact(
-        r"reg add HKCU\Environment /v EDITOR /t REG_SZ /d nvim /f",
-        CommandOutput::ok(""),
-    );
     let eplan = env_p
         .plan(&win_ctx, &env_res, None, &InspectState::Absent)
         .unwrap();
@@ -328,29 +319,25 @@ fn env_and_path_providers_support_windows_and_unix_reversibly() {
         ApplyOutcome::Changed { entry: Some(e), .. } => e,
         other => panic!("unexpected: {other:?}"),
     };
-    runner.stub_exact(
-        r"reg delete HKCU\Environment /v EDITOR /f",
-        CommandOutput::ok(""),
+    assert_eq!(
+        registry.get(r"HKCU\Environment", "EDITOR"),
+        Some(RegistryData::String("nvim".into()))
     );
     let _ = env_p.prune(&win_ctx, &eentry).unwrap();
+    assert_eq!(registry.get(r"HKCU\Environment", "EDITOR"), None);
 
     // Windows PATH appends one entry and removes only that single entry on prune.
-    let path_p = PathEntryProvider::for_test(None);
+    let path_p = PathEntryProvider::for_test_with_backend(None, backend);
     let path_res = DesiredResource::PathEntry(DesiredPathEntry {
         entry: r"C:\Tools\bin".into(),
         entry_normalized: "c:/tools/bin".into(),
         scope: OsScope::User,
         origins: vec![ResourceOrigin::Profile("base".into())],
     });
-    runner.stub_exact(
-        r"reg query HKCU\Environment /v Path",
-        CommandOutput::ok(
-            "\nHKEY_CURRENT_USER\\Environment\n    Path    REG_EXPAND_SZ    C:\\Existing;C:\\Other\n",
-        ),
-    );
-    runner.stub_exact(
-        r"reg add HKCU\Environment /v Path /t REG_EXPAND_SZ /d C:\Existing;C:\Other;C:\Tools\bin /f",
-        CommandOutput::ok(""),
+    registry.set(
+        r"HKCU\Environment",
+        "Path",
+        RegistryData::ExpandString(r"C:\Existing;C:\Other".into()),
     );
     let pplan = path_p
         .plan(&win_ctx, &path_res, None, &InspectState::Absent)
@@ -359,17 +346,21 @@ fn env_and_path_providers_support_windows_and_unix_reversibly() {
         ApplyOutcome::Changed { entry: Some(e), .. } => e,
         other => panic!("unexpected: {other:?}"),
     };
-    runner.stub_exact(
-        r"reg query HKCU\Environment /v Path",
-        CommandOutput::ok(
-            "\nHKEY_CURRENT_USER\\Environment\n    Path    REG_EXPAND_SZ    C:\\Existing;C:\\Other;C:\\Tools\\bin\n",
-        ),
-    );
-    runner.stub_exact(
-        r"reg add HKCU\Environment /v Path /t REG_EXPAND_SZ /d C:\Existing;C:\Other /f",
-        CommandOutput::ok(""),
+    assert_eq!(
+        registry.get(r"HKCU\Environment", "Path"),
+        Some(RegistryData::ExpandString(
+            r"C:\Existing;C:\Other;C:\Tools\bin".into()
+        ))
     );
     let _ = path_p.prune(&win_ctx, &pentry).unwrap();
+    assert_eq!(
+        registry.get(r"HKCU\Environment", "Path"),
+        Some(RegistryData::ExpandString(r"C:\Existing;C:\Other".into()))
+    );
+    assert!(
+        runner.recorded().is_empty(),
+        "must never spawn reg.exe subprocesses"
+    );
 
     // Linux environment.d drop-in for user env.
     let linux_facts =

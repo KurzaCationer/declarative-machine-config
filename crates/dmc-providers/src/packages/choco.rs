@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use dmc_core::command::CommandSpec;
 use dmc_core::model::{DesiredResource, ExecutionPhase, Provenance};
@@ -10,60 +9,11 @@ use dmc_core::provider::{
 use dmc_core::state::LocalStateEntry;
 use dmc_core::{CoreError, Result};
 
-use super::bootstrap::{BootstrapPrompter, DefaultBootstrapPrompter, declined_bootstrap_error};
-
-const CHOCO_BOOTSTRAP_CMD: &str = "Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; iex ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))";
-
 /// Windows Chocolatey Provider (always batched into the single UAC elevated worker).
-pub struct ChocoProvider {
-    prompter: Arc<dyn BootstrapPrompter>,
-}
-
-impl Default for ChocoProvider {
-    fn default() -> Self {
-        Self::new(Arc::new(DefaultBootstrapPrompter))
-    }
-}
+#[derive(Debug, Default)]
+pub struct ChocoProvider;
 
 impl ChocoProvider {
-    pub fn new(prompter: Arc<dyn BootstrapPrompter>) -> Self {
-        Self { prompter }
-    }
-
-    fn ensure_choco(&self, ctx: &ProviderContext<'_>) -> Result<()> {
-        if ctx.runner.which("choco").is_some() {
-            return Ok(());
-        }
-        if !ctx.interactive && !ctx.yes {
-            return Err(declined_bootstrap_error("choco", CHOCO_BOOTSTRAP_CMD));
-        }
-        let approved = if ctx.yes {
-            true
-        } else {
-            self.prompter
-                .confirm_bootstrap("choco", CHOCO_BOOTSTRAP_CMD)?
-        };
-        if !approved {
-            return Err(declined_bootstrap_error("choco", CHOCO_BOOTSTRAP_CMD));
-        }
-        let out = ctx.runner.run(
-            &CommandSpec::new(
-                "powershell",
-                ["-NoProfile", "-Command", CHOCO_BOOTSTRAP_CMD],
-            )
-            .elevated(true),
-        )?;
-        if !out.success() {
-            return Err(CoreError::Provider {
-                provider: "choco".to_string(),
-                resource_id: "choco".to_string(),
-                message: format!("failed to bootstrap choco: {}", out.stderr.trim()),
-            });
-        }
-        ctx.runner.refresh_path();
-        Ok(())
-    }
-
     /// Match Chocolatey `--limit-output` lines (`<id>|<version>`).
     pub fn limit_output_contains(stdout: &str, pkg: &str) -> bool {
         stdout.lines().any(|line| {
@@ -161,7 +111,13 @@ impl Provider for ChocoProvider {
         _action: &PlannedAction,
         local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
-        self.ensure_choco(ctx)?;
+        if ctx.runner.which("choco").is_none() {
+            return Err(CoreError::Provider {
+                provider: "choco".to_string(),
+                resource_id: resource.resource_id().to_string(),
+                message: "choco is declared in your config but not installed on PATH".to_string(),
+            });
+        }
         let pkg = resource.resource_id().item_id().to_string();
         let mut args = vec!["install", &pkg];
         if ctx.yes || !ctx.interactive {
@@ -236,7 +192,7 @@ impl Provider for ChocoProvider {
             detail: if available {
                 "choco found on PATH".to_string()
             } else {
-                "choco not installed (will prompt to bootstrap on sync)".to_string()
+                "choco not found on PATH".to_string()
             },
         }
     }
