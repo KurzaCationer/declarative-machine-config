@@ -144,15 +144,17 @@ command = "echo fired>>\"$($hookLog.Replace('\', '\\'))\""
     try {
       while (-not (Test-Path $portFile)) { Start-Sleep -Milliseconds 100 }
       $port = (Get-Content $portFile).Trim()
-      & .\scripts\install.ps1 -Version '0.1.0' -InstallDir $instDir.FullName -DownloadBaseUrl "http://127.0.0.1:$port"
+      & .\scripts\install.ps1 -Version '0.1.0' -InstallDir $instDir.FullName -DownloadBaseUrl "http://127.0.0.1:$port" -NoPathModify
       $verOut = & (Join-Path $instDir 'dmc.exe') --version | Out-String
       if ($verOut -notmatch '0\.1\.0') { throw "Installed dmc version mismatch: $verOut" }
       $firstCount = @(Get-Content $reqLog).Count
       if ($firstCount -ne 2) { throw "Expected 2 downloads on first install, got $firstCount" }
-      $secondOut = & .\scripts\install.ps1 -Version '0.1.0' -InstallDir $instDir.FullName -DownloadBaseUrl "http://127.0.0.1:$port" | Out-String
+      $secondOut = & .\scripts\install.ps1 -Version '0.1.0' -InstallDir $instDir.FullName -DownloadBaseUrl "http://127.0.0.1:$port" -NoPathModify | Out-String
       if ($secondOut -notmatch 'skipping download') { throw "Expected second install to skip download" }
       $secondCount = @(Get-Content $reqLog).Count
       if ($secondCount -ne $firstCount) { throw "Expected zero extra downloads on matching version" }
+      $reinitOut = & .\scripts\install.ps1 -Version '0.1.0' -InstallDir $instDir.FullName -DownloadBaseUrl "http://127.0.0.1:$port" -RepoUrl 'https://example.invalid/dmc-state' -DryRun -NoPathModify | Out-String
+      if ($reinitOut -notmatch 'skipping download' -or $reinitOut -notmatch 'would run .* init https://example\.invalid/dmc-state') { throw "Expected dry-run re-init on existing version: $reinitOut" }
       $selfExe = Join-Path $tmp 'self-updated-dmc.exe'
       $updOut = & $dmc self-update --version 0.2.0 --base-url "http://127.0.0.1:$port" --target-exe $selfExe | Out-String
       if ($updOut -notmatch '0\.1\.0 -> 0\.2\.0') { throw "Unexpected self-update output: $updOut" }

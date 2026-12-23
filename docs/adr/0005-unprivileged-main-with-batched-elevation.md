@@ -10,4 +10,4 @@
 ## Consequences
 
 - Every **Provider** must declare whether each planned operation requires elevation so the execution planner can split user-space and privileged actions cleanly.
-- The Windows elevated worker exchanges a serialized sub-plan and incremental **State Ledger** results with the parent process over a secure local channel so per-resource crash safety is preserved.
+- The Windows elevated worker exchanges a serialized sub-plan and incremental **Local State** results with the parent process over a secure local channel so per-resource crash safety is preserved.

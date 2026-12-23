@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use dmc_core::test_support::FakeCommandRunner;
 use dmc_core::{
-    ApplyOutcome, DesiredDotfile, DesiredResource, DotfileMode, InspectState, MachineFacts,
-    PlaceholderSecretResolver, PlannedActionKind, Provenance, Provider, ProviderContext,
-    ResourceOrigin, StateLedger,
+    ApplyOutcome, DesiredDotfile, DesiredResource, DotfileMode, InspectState, LocalState,
+    MachineFacts, PlaceholderSecretResolver, PlannedActionKind, Provenance, Provider,
+    ProviderContext, ResourceOrigin,
 };
 use dmc_providers::{ConflictChoice, ConflictResolver, DotfileProvider, capture_dotfile};
 use tempfile::TempDir;
@@ -214,7 +214,7 @@ fn three_way_merge_and_capture_refuses_template() {
     std::fs::write(&live, "line1=captured\n").unwrap();
     capture_dotfile(&home, &df).unwrap();
     assert_eq!(std::fs::read_to_string(&src).unwrap(), "line1=captured\n");
-    let _ = StateLedger::default();
+    let _ = LocalState::default();
 }
 
 struct RealSecretStub;
@@ -280,8 +280,8 @@ fn read_only_check_tracks_secret_template_by_source_hash_without_exposing_secret
         entry.base_snapshot_hash.is_none(),
         "must never save plaintext secret base snapshot"
     );
-    let ledger_json = serde_json::to_string(&entry).unwrap();
-    assert!(!ledger_json.contains("super-secret-value"));
+    let local_state_json = serde_json::to_string(&entry).unwrap();
+    assert!(!local_state_json.contains("super-secret-value"));
 
     // Read-only check with PlaceholderSecretResolver reports PresentMatching when source/vars unchanged.
     let ro_ctx = make_ctx(&repo, &home, &state, &facts, &vars, &runner, true);

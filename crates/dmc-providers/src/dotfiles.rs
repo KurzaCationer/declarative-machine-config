@@ -11,7 +11,7 @@ use dmc_core::provider::{
     ApplyOutcome, InspectState, PlannedAction, PlannedActionKind, Provider, ProviderContext,
     ProviderHealth,
 };
-use dmc_core::state::{LedgerEntry, StateLedger, hash_bytes, hash_source_and_vars};
+use dmc_core::state::{LocalState, LocalStateEntry, hash_bytes, hash_source_and_vars};
 use dmc_core::validate::render_template;
 use dmc_core::{CoreError, DotfileMode, PlaceholderSecretResolver, Result};
 use similar::TextDiff;
@@ -182,7 +182,7 @@ struct RenderedDesired {
 fn prepare_desired(
     ctx: &ProviderContext<'_>,
     dotfile: &DesiredDotfile,
-    ledger_entry: Option<&LedgerEntry>,
+    local_state_entry: Option<&LocalStateEntry>,
 ) -> Result<RenderedDesired> {
     let source_bytes =
         std::fs::read(&dotfile.source_path).map_err(|e| CoreError::io(&dotfile.source_path, e))?;
@@ -226,7 +226,7 @@ fn prepare_desired(
 
     // In read-only drift checks, never invoke live secret resolution (`pass-cli`).
     let (secrets, used_placeholder) =
-        if ctx.read_only && ledger_entry.is_some_and(|e| e.contains_secrets) {
+        if ctx.read_only && local_state_entry.is_some_and(|e| e.contains_secrets) {
             (
                 Arc::new(PlaceholderSecretResolver) as Arc<dyn dmc_core::SecretResolver>,
                 true,
@@ -283,7 +283,7 @@ fn save_backup(state_dir: &Path, target_normalized: &str, target_path: &Path) ->
 }
 
 fn save_base_snapshot(state_dir: &Path, content_hash: &str, bytes: &[u8]) -> Result<()> {
-    let path = StateLedger::base_snapshot_path(state_dir, content_hash);
+    let path = LocalState::base_snapshot_path(state_dir, content_hash);
     if path.exists() {
         return Ok(());
     }
@@ -380,8 +380,8 @@ fn make_dotfile_entry(
     source_hash: Option<String>,
     contains_secrets: bool,
     base_snapshot_hash: Option<String>,
-) -> LedgerEntry {
-    let mut entry = LedgerEntry::new("dotfile", &dotfile.target_normalized, provenance);
+) -> LocalStateEntry {
+    let mut entry = LocalStateEntry::new("dotfile", &dotfile.target_normalized, provenance);
     entry.content_hash = content_hash;
     entry.source_hash = source_hash;
     entry.contains_secrets = contains_secrets;
@@ -393,7 +393,7 @@ fn make_dotfile_entry(
     entry
 }
 
-/// Capture a live static dotfile back into the Config Repository.
+/// Capture a live static dotfile back into the State Repository.
 ///
 /// Templated `.tmpl` sources cannot be overwritten blindly from rendered output.
 pub fn capture_dotfile(home_dir: &Path, dotfile: &DesiredDotfile) -> Result<PathBuf> {
@@ -446,7 +446,7 @@ impl Provider for DotfileProvider {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<InspectState> {
         let DesiredResource::Dotfile(df) = resource else {
             return Err(CoreError::Provider {
@@ -471,7 +471,7 @@ impl Provider for DotfileProvider {
                     std::fs::read_link(&target_path).map_err(|e| CoreError::io(&target_path, e))?;
                 let actual_target = std::fs::canonicalize(&link_dest).unwrap_or(link_dest.clone());
                 if actual_target == expected_target || link_dest == df.source_path {
-                    return if ledger_entry.is_some() {
+                    return if local_state_entry.is_some() {
                         Ok(InspectState::PresentMatching {
                             content_hash: None,
                             metadata: BTreeMap::new(),
@@ -506,15 +506,15 @@ impl Provider for DotfileProvider {
         }
 
         // Copy / render mode.
-        let desired = prepare_desired(ctx, df, ledger_entry)?;
+        let desired = prepare_desired(ctx, df, local_state_entry)?;
         let live_bytes = std::fs::read(&target_path).map_err(|e| CoreError::io(&target_path, e))?;
         let live_hash = hash_bytes(&live_bytes);
 
         // In read-only drift checks on secret-bearing or encrypted files, avoid comparing placeholder output.
         if ctx.read_only
             && desired.used_placeholder
-            && (df.encrypted || ledger_entry.is_some_and(|e| e.contains_secrets))
-            && let Some(entry) = ledger_entry
+            && (df.encrypted || local_state_entry.is_some_and(|e| e.contains_secrets))
+            && let Some(entry) = local_state_entry
         {
             if entry.source_hash.as_deref() == Some(desired.source_hash.as_str()) {
                 return Ok(InspectState::PresentMatching {
@@ -531,7 +531,7 @@ impl Provider for DotfileProvider {
         }
 
         if live_hash == desired.content_hash {
-            return if ledger_entry.is_some() {
+            return if local_state_entry.is_some() {
                 Ok(InspectState::PresentMatching {
                     content_hash: Some(live_hash),
                     metadata: BTreeMap::new(),
@@ -561,7 +561,7 @@ impl Provider for DotfileProvider {
         Ok(InspectState::PresentDrifted {
             content_hash: Some(live_hash),
             diff,
-            reason: if ledger_entry.is_some() {
+            reason: if local_state_entry.is_some() {
                 "content differs from desired state".to_string()
             } else {
                 "pre-existing file differs from desired state".to_string()
@@ -574,10 +574,10 @@ impl Provider for DotfileProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> Result<PlannedAction> {
-        let (kind, reason, diff, requires_prompt) = match (observed, ledger_entry) {
+        let (kind, reason, diff, requires_prompt) = match (observed, local_state_entry) {
             (InspectState::Absent, Some(e)) if e.provenance == Provenance::Installed => (
                 PlannedActionKind::Reinstall,
                 "managed dotfile missing on disk; reinstalling".to_string(),
@@ -633,7 +633,7 @@ impl Provider for DotfileProvider {
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
         let DesiredResource::Dotfile(df) = resource else {
             return Err(CoreError::Provider {
@@ -647,7 +647,7 @@ impl Provider for DotfileProvider {
 
         if df.mode == DotfileMode::Symlink {
             let mut backup_path = None;
-            let provenance = ledger_entry.map(|e| e.provenance).unwrap_or_else(|| {
+            let provenance = local_state_entry.map(|e| e.provenance).unwrap_or_else(|| {
                 if target_path.exists() || std::fs::symlink_metadata(&target_path).is_ok() {
                     Provenance::PreExisting
                 } else {
@@ -708,9 +708,9 @@ impl Provider for DotfileProvider {
         }
 
         // Copy / rendered mode.
-        let desired = prepare_desired(ctx, df, ledger_entry)?;
+        let desired = prepare_desired(ctx, df, local_state_entry)?;
         let target_exists = target_path.exists();
-        let provenance = ledger_entry
+        let provenance = local_state_entry
             .map(|e| e.provenance)
             .unwrap_or(if target_exists {
                 Provenance::PreExisting
@@ -720,11 +720,9 @@ impl Provider for DotfileProvider {
 
         let mut backup_path = None;
         if target_exists && action.kind == PlannedActionKind::Update {
-            let base_bytes = ledger_entry
+            let base_bytes = local_state_entry
                 .and_then(|e| e.base_snapshot_hash.as_deref())
-                .and_then(|h| {
-                    std::fs::read(StateLedger::base_snapshot_path(ctx.state_dir, h)).ok()
-                });
+                .and_then(|h| std::fs::read(LocalState::base_snapshot_path(ctx.state_dir, h)).ok());
             let choice = if ctx.yes {
                 ConflictChoice::Overwrite
             } else if ctx.interactive {
@@ -864,7 +862,7 @@ impl Provider for DotfileProvider {
         })
     }
 
-    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LedgerEntry) -> Result<ApplyOutcome> {
+    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LocalStateEntry) -> Result<ApplyOutcome> {
         let target_path = expand_target_path(&entry.id, ctx.home_dir);
         match std::fs::symlink_metadata(&target_path) {
             Ok(_) => {

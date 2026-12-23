@@ -6,7 +6,7 @@ use dmc_core::resolver::ResolvedMachine;
 use dmc_providers::capture_dotfile;
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
-/// Capture a local modification, untracked file, or package (`<provider>:<pkg>`) into the Config Repository.
+/// Capture a local modification, untracked file, or package (`<provider>:<pkg>`) into the State Repository.
 pub fn run_capture(
     resolved: &ResolvedMachine,
     home_dir: &Path,

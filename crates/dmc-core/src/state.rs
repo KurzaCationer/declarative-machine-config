@@ -9,11 +9,11 @@ use sha2::{Digest, Sha256};
 use crate::error::{CoreError, Result};
 use crate::model::{Provenance, ResourceId};
 
-pub const STATE_LEDGER_VERSION: u32 = 1;
+pub const LOCAL_STATE_VERSION: u32 = 1;
 
-/// Per-Resource entry recorded in the Machine-local State Ledger.
+/// Per-Resource entry recorded in the Machine-local Local State.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LedgerEntry {
+pub struct LocalStateEntry {
     pub provider: String,
     pub id: String,
     pub provenance: Provenance,
@@ -39,7 +39,7 @@ pub struct LedgerEntry {
     pub updated_at: DateTime<Utc>,
 }
 
-impl LedgerEntry {
+impl LocalStateEntry {
     pub fn new(provider: impl Into<String>, id: impl Into<String>, provenance: Provenance) -> Self {
         let now = Utc::now();
         Self {
@@ -67,9 +67,9 @@ impl LedgerEntry {
     }
 }
 
-/// Machine-local JSON State Ledger stored outside the Config Repository.
+/// Machine-local JSON Local State stored outside the State Repository.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StateLedger {
+pub struct LocalState {
     pub version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_id: Option<String>,
@@ -78,13 +78,13 @@ pub struct StateLedger {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_repo_commit: Option<String>,
     #[serde(default)]
-    pub resources: BTreeMap<ResourceId, LedgerEntry>,
+    pub resources: BTreeMap<ResourceId, LocalStateEntry>,
 }
 
-impl Default for StateLedger {
+impl Default for LocalState {
     fn default() -> Self {
         Self {
-            version: STATE_LEDGER_VERSION,
+            version: LOCAL_STATE_VERSION,
             machine_id: None,
             last_sync_at: None,
             last_repo_commit: None,
@@ -93,14 +93,14 @@ impl Default for StateLedger {
     }
 }
 
-impl StateLedger {
+impl LocalState {
     pub fn load(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Ok(Self::default());
         }
         let raw = std::fs::read_to_string(path).map_err(|e| CoreError::io(path, e))?;
-        let ledger: Self = serde_json::from_str(&raw)?;
-        Ok(ledger)
+        let local_state: Self = serde_json::from_str(&raw)?;
+        Ok(local_state)
     }
 
     /// Persist atomically via temp file in the same directory + fsync + rename.
@@ -123,11 +123,11 @@ impl StateLedger {
         Ok(())
     }
 
-    pub fn get(&self, key: &ResourceId) -> Option<&LedgerEntry> {
+    pub fn get(&self, key: &ResourceId) -> Option<&LocalStateEntry> {
         self.resources.get(key)
     }
 
-    pub fn record(&mut self, mut entry: LedgerEntry) {
+    pub fn record(&mut self, mut entry: LocalStateEntry) {
         let key = entry.resource_id();
         let now = Utc::now();
         if let Some(prev) = self.resources.get(&key) {
@@ -137,7 +137,7 @@ impl StateLedger {
         self.resources.insert(key, entry);
     }
 
-    pub fn record_and_save(&mut self, path: &Path, entry: LedgerEntry) -> Result<()> {
+    pub fn record_and_save(&mut self, path: &Path, entry: LocalStateEntry) -> Result<()> {
         self.record(entry);
         self.save_atomic(path)
     }
@@ -146,7 +146,7 @@ impl StateLedger {
         &mut self,
         path: &Path,
         key: &ResourceId,
-    ) -> Result<Option<LedgerEntry>> {
+    ) -> Result<Option<LocalStateEntry>> {
         let removed = self.resources.remove(key);
         self.save_atomic(path)?;
         Ok(removed)

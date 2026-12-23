@@ -10,7 +10,7 @@ use dmc_core::provider::{
     ApplyOutcome, InspectState, PlannedAction, PlannedActionKind, Provider, ProviderContext,
     ProviderHealth,
 };
-use dmc_core::state::{LedgerEntry, hash_bytes, hash_source_and_vars};
+use dmc_core::state::{LocalStateEntry, hash_bytes, hash_source_and_vars};
 use dmc_core::validate::render_template;
 use dmc_core::{CoreError, PlaceholderSecretResolver, Result, SecretResolver};
 
@@ -20,7 +20,7 @@ use crate::dotfiles::{save_backup_with_mode, unified_diff, write_atomic_file_wit
 ///
 /// Safety invariants:
 /// - Supports static files, MiniJinja `.tmpl`, and `.age` / `.tmpl.age` encrypted files.
-/// - Never writes plaintext secrets to the State Ledger, base snapshots, or diffs.
+/// - Never writes plaintext secrets to the Local State, base snapshots, or diffs.
 /// - Saves a backup of any pre-existing file before modifying it so pruning restores the prior
 ///   file (and Unix mode) if pre-existing, or deletes it if tool-created.
 #[derive(Debug, Default)]
@@ -64,7 +64,7 @@ struct RenderedEtc {
 fn prepare_etc_desired(
     ctx: &ProviderContext<'_>,
     file: &DesiredEtcFile,
-    ledger_entry: Option<&LedgerEntry>,
+    local_state_entry: Option<&LocalStateEntry>,
 ) -> Result<RenderedEtc> {
     let source_bytes =
         std::fs::read(&file.source_path).map_err(|e| CoreError::io(&file.source_path, e))?;
@@ -106,7 +106,7 @@ fn prepare_etc_desired(
     })?;
 
     let (secrets, used_placeholder) =
-        if ctx.read_only && ledger_entry.is_some_and(|e| e.contains_secrets) {
+        if ctx.read_only && local_state_entry.is_some_and(|e| e.contains_secrets) {
             (
                 Arc::new(PlaceholderSecretResolver) as Arc<dyn SecretResolver>,
                 true,
@@ -155,11 +155,11 @@ impl Provider for EtcFileProvider {
         action.is_mutating()
     }
 
-    fn prune_requires_elevation(&self, _entry: &LedgerEntry) -> bool {
+    fn prune_requires_elevation(&self, _entry: &LocalStateEntry) -> bool {
         true
     }
 
-    fn can_prune_pre_existing(&self, entry: &LedgerEntry) -> bool {
+    fn can_prune_pre_existing(&self, entry: &LocalStateEntry) -> bool {
         entry
             .metadata
             .get("prior_modified")
@@ -171,7 +171,7 @@ impl Provider for EtcFileProvider {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<InspectState> {
         let DesiredResource::EtcFile(ef) = resource else {
             return Err(CoreError::Provider {
@@ -188,14 +188,14 @@ impl Provider for EtcFileProvider {
             Err(e) => return Err(CoreError::io(&target_path, e)),
         }
 
-        let desired = prepare_etc_desired(ctx, ef, ledger_entry)?;
+        let desired = prepare_etc_desired(ctx, ef, local_state_entry)?;
         let live_bytes = std::fs::read(&target_path).map_err(|e| CoreError::io(&target_path, e))?;
         let live_hash = hash_bytes(&live_bytes);
 
         if ctx.read_only
             && desired.used_placeholder
-            && (ef.encrypted || ledger_entry.is_some_and(|e| e.contains_secrets))
-            && let Some(entry) = ledger_entry
+            && (ef.encrypted || local_state_entry.is_some_and(|e| e.contains_secrets))
+            && let Some(entry) = local_state_entry
         {
             if entry.source_hash.as_deref() == Some(desired.source_hash.as_str()) {
                 return Ok(InspectState::PresentMatching {
@@ -212,7 +212,7 @@ impl Provider for EtcFileProvider {
         }
 
         if live_hash == desired.content_hash {
-            return if ledger_entry.is_some() {
+            return if local_state_entry.is_some() {
                 Ok(InspectState::PresentMatching {
                     content_hash: Some(live_hash),
                     metadata: BTreeMap::new(),
@@ -250,10 +250,10 @@ impl Provider for EtcFileProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> Result<PlannedAction> {
-        let (kind, reason, diff) = match (observed, ledger_entry) {
+        let (kind, reason, diff) = match (observed, local_state_entry) {
             (InspectState::Absent, Some(e)) if e.provenance == Provenance::Installed => (
                 PlannedActionKind::Reinstall,
                 "managed /etc file missing; reinstalling".to_string(),
@@ -291,7 +291,7 @@ impl Provider for EtcFileProvider {
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         _action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
         let DesiredResource::EtcFile(ef) = resource else {
             return Err(CoreError::Provider {
@@ -300,13 +300,13 @@ impl Provider for EtcFileProvider {
                 message: "expected etc_file resource".into(),
             });
         };
-        let desired = prepare_etc_desired(ctx, ef, ledger_entry)?;
+        let desired = prepare_etc_desired(ctx, ef, local_state_entry)?;
         let target_path = self.resolve_target(&ef.target_normalized);
         let existed = target_path.exists();
 
         // Preserve original pre-dmc backup across repeated updates so prune restores cleanly.
         let mut backup_path_out = None;
-        let (provenance, prior, prior_modified) = if let Some(prev) = ledger_entry
+        let (provenance, prior, prior_modified) = if let Some(prev) = local_state_entry
             && let Some(saved) = prev.metadata.get("prior").cloned()
         {
             let pm = prev
@@ -349,7 +349,7 @@ impl Provider for EtcFileProvider {
         };
         write_atomic_file_with_mode(&target_path, &desired.bytes, unix_mode)?;
 
-        let mut entry = LedgerEntry::new("etc-file", &ef.target_normalized, provenance);
+        let mut entry = LocalStateEntry::new("etc-file", &ef.target_normalized, provenance);
         entry.content_hash = Some(desired.content_hash);
         entry.source_hash = Some(desired.source_hash);
         entry.contains_secrets = desired.contains_secrets;
@@ -366,7 +366,7 @@ impl Provider for EtcFileProvider {
         })
     }
 
-    fn prune(&self, _ctx: &ProviderContext<'_>, entry: &LedgerEntry) -> Result<ApplyOutcome> {
+    fn prune(&self, _ctx: &ProviderContext<'_>, entry: &LocalStateEntry) -> Result<ApplyOutcome> {
         let target_path = self.resolve_target(&entry.id);
         let prior = entry.metadata.get("prior");
         let existed = prior

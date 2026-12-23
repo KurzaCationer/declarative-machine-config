@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{CoreError, Result};
 use crate::model::{DesiredHook, DesiredResource};
 use crate::provider::{ApplyOutcome, PlannedAction};
-use crate::state::LedgerEntry;
+use crate::state::LocalStateEntry;
 
 /// Requests sent from the unprivileged parent `dmc` process to the single elevated self-worker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,11 +17,11 @@ pub enum WorkerRequest {
     Apply {
         resource: Box<DesiredResource>,
         action: Box<PlannedAction>,
-        ledger_entry: Option<Box<LedgerEntry>>,
+        local_state_entry: Option<Box<LocalStateEntry>>,
         yes: bool,
     },
     Prune {
-        ledger_entry: Box<LedgerEntry>,
+        local_state_entry: Box<LocalStateEntry>,
         yes: bool,
     },
     RunHook {

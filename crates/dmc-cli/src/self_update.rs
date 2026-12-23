@@ -6,9 +6,28 @@ use sha2::{Digest, Sha256};
 
 pub const DEFAULT_RELEASE_REPO: &str = "KurzaCationer/declarative-machine-config";
 
+/// Release channel for `dmc self-update`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseChannel {
+    Stable,
+    Nightly,
+}
+
+impl ReleaseChannel {
+    /// Infer channel from an installed version string so nightly installs stay on nightly
+    /// and stable installs stay on stable unless explicitly overridden.
+    pub fn from_version(version: &str) -> Self {
+        if normalize_version(version).contains("-nightly") {
+            Self::Nightly
+        } else {
+            Self::Stable
+        }
+    }
+}
+
 /// Abstraction for fetching release metadata and assets (real `ureq` HTTP in prod, fake in tests).
 pub trait ReleaseFetcher {
-    fn fetch_latest_tag(&self, release_repo: &str) -> Result<String>;
+    fn fetch_latest_tag(&self, release_repo: &str, channel: ReleaseChannel) -> Result<String>;
     fn download_bytes(&self, url: &str) -> Result<Vec<u8>>;
 }
 
@@ -17,22 +36,43 @@ pub trait ReleaseFetcher {
 pub struct UreqReleaseFetcher;
 
 impl ReleaseFetcher for UreqReleaseFetcher {
-    fn fetch_latest_tag(&self, release_repo: &str) -> Result<String> {
-        let url = format!("https://api.github.com/repos/{release_repo}/releases/latest");
-        let resp = ureq::get(&url)
-            .set("User-Agent", "dmc-self-update")
-            .set("Accept", "application/vnd.github+json")
-            .call()
-            .with_context(|| format!("failed to query latest release from {url}"))?;
-        let body: serde_json::Value = resp
-            .into_json()
-            .context("failed to parse GitHub releases JSON")?;
-        let tag = body
-            .get("tag_name")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .context("release JSON missing tag_name")?;
-        Ok(tag.trim().to_string())
+    fn fetch_latest_tag(&self, release_repo: &str, channel: ReleaseChannel) -> Result<String> {
+        match channel {
+            ReleaseChannel::Stable => {
+                let url = format!("https://api.github.com/repos/{release_repo}/releases/latest");
+                let resp = ureq::get(&url)
+                    .set("User-Agent", "dmc-self-update")
+                    .set("Accept", "application/vnd.github+json")
+                    .call()
+                    .with_context(|| {
+                        format!(
+                            "failed to query latest stable release from {url} (pass --nightly to update from nightly prereleases)"
+                        )
+                    })?;
+                let body: serde_json::Value = resp
+                    .into_json()
+                    .context("failed to parse GitHub releases JSON")?;
+                let tag = body
+                    .get("tag_name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .context("release JSON missing tag_name")?;
+                Ok(tag.trim().to_string())
+            }
+            ReleaseChannel::Nightly => {
+                let url =
+                    format!("https://api.github.com/repos/{release_repo}/releases?per_page=30");
+                let resp = ureq::get(&url)
+                    .set("User-Agent", "dmc-self-update")
+                    .set("Accept", "application/vnd.github+json")
+                    .call()
+                    .with_context(|| format!("failed to query nightly releases from {url}"))?;
+                let body: serde_json::Value = resp
+                    .into_json()
+                    .context("failed to parse GitHub releases JSON")?;
+                parse_latest_nightly_tag(&body)
+            }
+        }
     }
 
     fn download_bytes(&self, url: &str) -> Result<Vec<u8>> {
@@ -48,11 +88,41 @@ impl ReleaseFetcher for UreqReleaseFetcher {
     }
 }
 
+/// Extract the newest published nightly prerelease tag from GitHub's `/releases` array.
+pub fn parse_latest_nightly_tag(body: &serde_json::Value) -> Result<String> {
+    let releases = body
+        .as_array()
+        .context("expected JSON array from GitHub releases list")?;
+    for release in releases {
+        let is_draft = release
+            .get("draft")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let is_prerelease = release
+            .get("prerelease")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if is_draft || !is_prerelease {
+            continue;
+        }
+        if let Some(tag) = release
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.contains("-nightly"))
+        {
+            return Ok(tag.to_string());
+        }
+    }
+    bail!("no published nightly prerelease found on GitHub")
+}
+
 /// Options for `dmc self-update`.
 #[derive(Debug, Clone)]
 pub struct UpdateOptions {
     pub release_repo: String,
     pub requested_version: Option<String>,
+    pub channel: ReleaseChannel,
     pub base_url: Option<String>,
     pub current_version: String,
     pub target_exe: PathBuf,
@@ -225,7 +295,7 @@ pub fn perform_self_update(
             if opts.base_url.is_some() {
                 bail!("--version must be specified when using --base-url");
             }
-            fetcher.fetch_latest_tag(&opts.release_repo)?
+            fetcher.fetch_latest_tag(&opts.release_repo, opts.channel)?
         }
     };
     let current = normalize_version(&opts.current_version).to_string();
@@ -275,15 +345,19 @@ mod tests {
     use super::*;
 
     struct FakeFetcher {
-        latest_tag: String,
+        stable_tag: String,
+        nightly_tag: String,
         sums: String,
         binary: Vec<u8>,
         downloads: AtomicUsize,
     }
 
     impl ReleaseFetcher for FakeFetcher {
-        fn fetch_latest_tag(&self, _release_repo: &str) -> Result<String> {
-            Ok(self.latest_tag.clone())
+        fn fetch_latest_tag(&self, _release_repo: &str, channel: ReleaseChannel) -> Result<String> {
+            Ok(match channel {
+                ReleaseChannel::Stable => self.stable_tag.clone(),
+                ReleaseChannel::Nightly => self.nightly_tag.clone(),
+            })
         }
 
         fn download_bytes(&self, url: &str) -> Result<Vec<u8>> {
@@ -300,6 +374,33 @@ mod tests {
         let mut h = Sha256::new();
         h.update(bytes);
         hex::encode(h.finalize())
+    }
+
+    #[test]
+    fn infers_release_channel_and_parses_nightly_list() {
+        assert_eq!(
+            ReleaseChannel::from_version("0.1.0"),
+            ReleaseChannel::Stable
+        );
+        assert_eq!(
+            ReleaseChannel::from_version("v0.1.0-nightly.20"),
+            ReleaseChannel::Nightly
+        );
+        assert_eq!(
+            ReleaseChannel::from_version("dmc 0.2.0-nightly.3"),
+            ReleaseChannel::Nightly
+        );
+
+        let payload = serde_json::json!([
+            { "tag_name": "v0.1.0-nightly.25", "draft": true, "prerelease": true },
+            { "tag_name": "v0.1.0", "draft": false, "prerelease": false },
+            { "tag_name": "v0.1.0-nightly.21", "draft": false, "prerelease": true },
+            { "tag_name": "v0.1.0-nightly.20", "draft": false, "prerelease": true }
+        ]);
+        assert_eq!(
+            parse_latest_nightly_tag(&payload).unwrap(),
+            "v0.1.0-nightly.21"
+        );
     }
 
     #[test]
@@ -328,14 +429,15 @@ mod tests {
     }
 
     #[test]
-    fn skips_download_when_up_to_date_and_rejects_bad_checksum() {
+    fn skips_download_when_up_to_date_and_preserves_channel_and_rejects_bad_checksum() {
         let tmp = TempDir::new().unwrap();
         let exe = tmp.path().join("dmc.exe");
         std::fs::write(&exe, b"original-binary").unwrap();
 
         let good_payload = b"new-binary-v0.2.0";
         let fetcher = FakeFetcher {
-            latest_tag: "v0.1.0".into(),
+            stable_tag: "v0.1.0".into(),
+            nightly_tag: "v0.1.0-nightly.21".into(),
             sums: format!(
                 "{}  dmc-x86_64-pc-windows-msvc.exe\n",
                 sha256_hex(good_payload)
@@ -346,6 +448,7 @@ mod tests {
         let opts = UpdateOptions {
             release_repo: DEFAULT_RELEASE_REPO.into(),
             requested_version: None,
+            channel: ReleaseChannel::from_version("0.1.0"),
             base_url: None,
             current_version: "0.1.0".into(),
             target_exe: exe.clone(),
@@ -361,9 +464,30 @@ mod tests {
         );
         assert_eq!(fetcher.downloads.load(Ordering::SeqCst), 0);
 
+        // Nightly binary stays on nightly channel without switching to stable.
+        let nightly_opts = UpdateOptions {
+            release_repo: DEFAULT_RELEASE_REPO.into(),
+            requested_version: None,
+            channel: ReleaseChannel::from_version("0.1.0-nightly.20"),
+            base_url: None,
+            current_version: "0.1.0-nightly.20".into(),
+            target_exe: exe.clone(),
+            check_only: true,
+            os: "windows".into(),
+            arch: "x86_64".into(),
+        };
+        assert_eq!(
+            perform_self_update(&nightly_opts, &fetcher).unwrap(),
+            UpdateOutcome::UpdateAvailable {
+                current: "0.1.0-nightly.20".into(),
+                target: "0.1.0-nightly.21".into(),
+            }
+        );
+
         // Bad checksum must fail without overwriting target binary.
         let bad_fetcher = FakeFetcher {
-            latest_tag: "v0.2.0".into(),
+            stable_tag: "v0.2.0".into(),
+            nightly_tag: "v0.2.0-nightly.1".into(),
             sums: format!("{}  dmc-x86_64-pc-windows-msvc.exe\n", "0".repeat(64)),
             binary: good_payload.to_vec(),
             downloads: AtomicUsize::new(0),
@@ -425,6 +549,7 @@ mod tests {
         let opts = UpdateOptions {
             release_repo: DEFAULT_RELEASE_REPO.into(),
             requested_version: Some("0.2.0".into()),
+            channel: ReleaseChannel::Stable,
             base_url: Some(format!("http://{addr}")),
             current_version: "0.1.0".into(),
             target_exe: exe.clone(),

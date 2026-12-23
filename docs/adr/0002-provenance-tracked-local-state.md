@@ -1,6 +1,6 @@
-# Track per-resource provenance in a local State Ledger
+# Track per-resource provenance in Local State
 
-Every managed **Machine** maintains a local **State Ledger** recording each tracked **Resource** and its **Provenance** (`installed` vs. `pre-existing`) per **Provider**. Unlike purely declarative systems that assume full ownership and prune anything undeclared, this tool will never uninstall software or delete state that existed on the **Machine** prior to management, while still pruning tool-installed **Orphans** removed from the **Config Repository**.
+Every managed **Machine** maintains **Local State** recording each tracked **Resource** and its **Provenance** (`installed` vs. `pre-existing`) per **Provider**. Unlike purely declarative systems that assume full ownership and prune anything undeclared, this tool will never uninstall software or delete state that existed on the **Machine** prior to management, while still pruning tool-installed **Orphans** removed from the **State Repository**.
 
 ## Considered Options
 

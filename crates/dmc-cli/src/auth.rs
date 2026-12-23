@@ -24,7 +24,7 @@ struct TokenPollResponse {
     error: Option<String>,
 }
 
-/// Optional GitHub OAuth Device Flow for cloning private Config Repositories during `dmc init`.
+/// Optional GitHub OAuth Device Flow for cloning private State Repositories during `dmc init`.
 ///
 /// Uses `DMC_GITHUB_CLIENT_ID` when configured, with clean PAT/SSH fallbacks.
 pub fn github_device_flow(client_id: &str) -> Result<String> {

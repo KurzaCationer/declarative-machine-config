@@ -18,11 +18,16 @@ pub struct WhenCondition {
 }
 
 impl WhenCondition {
-    pub fn matches(&self, os: &str, distro: &str, arch: &str) -> bool {
+    pub fn matches(&self, os: &str, distro: &str, distro_like: &[String], arch: &str) -> bool {
         if !self.os.is_empty() && !self.os.iter().any(|o| o.eq_ignore_ascii_case(os)) {
             return false;
         }
-        if !self.distro.is_empty() && !self.distro.iter().any(|d| d.eq_ignore_ascii_case(distro)) {
+        if !self.distro.is_empty()
+            && !self.distro.iter().any(|d| {
+                d.eq_ignore_ascii_case(distro)
+                    || distro_like.iter().any(|like| d.eq_ignore_ascii_case(like))
+            })
+        {
             return false;
         }
         if !self.arch.is_empty() && !self.arch.iter().any(|a| a.eq_ignore_ascii_case(arch)) {
@@ -559,7 +564,7 @@ pub struct ProfileManifest {
     pub hooks: Vec<HookEntry>,
 }
 
-/// Untracked local-only variable and secret-reference overrides stored outside the Config Repository (`local.toml`).
+/// Untracked local-only variable and secret-reference overrides stored outside the State Repository (`local.toml`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalOverrides {

@@ -45,7 +45,7 @@ pub use secrets::{
     PlaceholderSecretResolver, RecordingSecretResolver, SecretResolver, redact_secret,
     validate_pass_uri,
 };
-pub use state::{LedgerEntry, StateLedger, hash_bytes, hash_source_and_vars};
+pub use state::{LocalState, LocalStateEntry, hash_bytes, hash_source_and_vars};
 pub use status::{SyncHealth, SyncStatus};
 pub use validate::{
     ValidationIssue, ValidationOptions, ValidationReport, ValidationSeverity, render_template,

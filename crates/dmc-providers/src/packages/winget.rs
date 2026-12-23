@@ -5,7 +5,7 @@ use dmc_core::model::{DesiredResource, ExecutionPhase, Provenance};
 use dmc_core::provider::{
     ApplyOutcome, InspectState, PlannedAction, PlannedActionKind, Provider, ProviderContext,
 };
-use dmc_core::state::LedgerEntry;
+use dmc_core::state::LocalStateEntry;
 use dmc_core::{CoreError, Result};
 
 /// Windows `winget` Provider.
@@ -42,7 +42,7 @@ impl Provider for WingetProvider {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<InspectState> {
         let id = resource.resource_id().item_id().to_string();
         let out = ctx.runner.run(&CommandSpec::new(
@@ -50,7 +50,7 @@ impl Provider for WingetProvider {
             ["list", "--exact", "--id", &id, "--accept-source-agreements"],
         ))?;
         if out.success() && Self::output_contains_exact_id(&out.stdout, &id) {
-            if ledger_entry.is_some() {
+            if local_state_entry.is_some() {
                 Ok(InspectState::PresentMatching {
                     content_hash: None,
                     metadata: BTreeMap::new(),
@@ -70,10 +70,10 @@ impl Provider for WingetProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> Result<PlannedAction> {
-        let (kind, reason) = match (observed, ledger_entry) {
+        let (kind, reason) = match (observed, local_state_entry) {
             (InspectState::Absent, Some(e)) if e.provenance == Provenance::Installed => (
                 PlannedActionKind::Reinstall,
                 "managed winget package missing; reinstalling",
@@ -103,7 +103,7 @@ impl Provider for WingetProvider {
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         _action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
         let (id, interactive_pkg) = match resource {
             DesiredResource::Package(p) => (p.id.clone(), p.interactive),
@@ -139,17 +139,17 @@ impl Provider for WingetProvider {
             });
         }
 
-        let provenance = ledger_entry
+        let provenance = local_state_entry
             .map(|e| e.provenance)
             .unwrap_or(Provenance::Installed);
         Ok(ApplyOutcome::Changed {
-            entry: Some(LedgerEntry::new("winget", &id, provenance)),
+            entry: Some(LocalStateEntry::new("winget", &id, provenance)),
             message: format!("installed winget:{id}"),
             backup_path: None,
         })
     }
 
-    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LedgerEntry) -> Result<ApplyOutcome> {
+    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LocalStateEntry) -> Result<ApplyOutcome> {
         let mut args = vec![
             "uninstall",
             "--exact",

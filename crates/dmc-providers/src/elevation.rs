@@ -122,7 +122,7 @@ pub fn run_elevated_worker(
             WorkerRequest::Apply {
                 resource,
                 action,
-                ledger_entry,
+                local_state_entry,
                 yes,
             } => {
                 let Some(provider) = providers.get(resource.provider()) else {
@@ -148,22 +148,26 @@ pub fn run_elevated_worker(
                     interactive: ctx_base.interactive,
                     read_only: false,
                 };
-                let resp = match provider.apply(&ctx, &resource, &action, ledger_entry.as_deref()) {
-                    Ok(outcome) => WorkerResponse::Completed {
-                        outcome: Box::new(outcome),
-                    },
-                    Err(e) => WorkerResponse::Error {
-                        message: e.to_string(),
-                    },
-                };
+                let resp =
+                    match provider.apply(&ctx, &resource, &action, local_state_entry.as_deref()) {
+                        Ok(outcome) => WorkerResponse::Completed {
+                            outcome: Box::new(outcome),
+                        },
+                        Err(e) => WorkerResponse::Error {
+                            message: e.to_string(),
+                        },
+                    };
                 write_ndjson_line(&mut writer, &resp)?;
             }
-            WorkerRequest::Prune { ledger_entry, yes } => {
-                let Some(provider) = providers.get(&ledger_entry.provider) else {
+            WorkerRequest::Prune {
+                local_state_entry,
+                yes,
+            } => {
+                let Some(provider) = providers.get(&local_state_entry.provider) else {
                     write_ndjson_line(
                         &mut writer,
                         &WorkerResponse::Error {
-                            message: format!("unknown provider '{}'", ledger_entry.provider),
+                            message: format!("unknown provider '{}'", local_state_entry.provider),
                         },
                     )?;
                     continue;
@@ -182,7 +186,7 @@ pub fn run_elevated_worker(
                     interactive: ctx_base.interactive,
                     read_only: false,
                 };
-                let resp = match provider.prune(&ctx, &ledger_entry) {
+                let resp = match provider.prune(&ctx, &local_state_entry) {
                     Ok(outcome) => WorkerResponse::Completed {
                         outcome: Box::new(outcome),
                     },
@@ -320,6 +324,9 @@ mod unix {
             .map_err(|e| CoreError::Elevation(format!("failed to bind worker socket: {e}")))?;
         std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| CoreError::io(&sock_path, e))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| CoreError::Elevation(format!("failed to configure worker socket: {e}")))?;
 
         let exe = std::env::current_exe()
             .map_err(|e| CoreError::Elevation(format!("failed to locate current exe: {e}")))?;
@@ -348,10 +355,41 @@ mod unix {
             .spawn()
             .map_err(|e| CoreError::Elevation(format!("failed to spawn sudo worker: {e}")))?;
 
-        let (stream, _) = listener.accept().map_err(|e| {
-            let _ = child.kill();
-            CoreError::Elevation(format!("elevated worker failed to connect: {e}"))
-        })?;
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).map_err(|e| {
+                        let _ = child.kill();
+                        CoreError::Elevation(format!("failed to configure worker stream: {e}"))
+                    })?;
+                    break stream;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            return Err(CoreError::Elevation(format!(
+                                "elevated worker exited before connecting (status: {status})"
+                            )));
+                        }
+                        Ok(None) => {
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                        Err(wait_err) => {
+                            let _ = child.kill();
+                            return Err(CoreError::Elevation(format!(
+                                "failed waiting for elevated worker: {wait_err}"
+                            )));
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    return Err(CoreError::Elevation(format!(
+                        "elevated worker failed to connect: {err}"
+                    )));
+                }
+            }
+        };
         let reader =
             BufReader::new(stream.try_clone().map_err(|e| {
                 CoreError::Elevation(format!("failed to clone worker socket: {e}"))
@@ -380,7 +418,13 @@ mod windows {
     use std::os::windows::io::FromRawHandle;
     use std::ptr;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+    };
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
@@ -390,7 +434,9 @@ mod windows {
         ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
         PIPE_TYPE_BYTE, PIPE_WAIT,
     };
-    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, INFINITE, WaitForSingleObject,
+    };
     use windows_sys::Win32::UI::Shell::{
         SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
     };
@@ -594,20 +640,72 @@ mod windows {
             ));
         }
 
-        let connected = unsafe { ConnectNamedPipe(pipe_handle, ptr::null_mut()) };
-        if connected == 0 {
-            let err = std::io::Error::last_os_error();
-            // ERROR_PIPE_CONNECTED (535) means the client connected before ConnectNamedPipe ran.
-            if err.raw_os_error() != Some(535) {
-                unsafe {
-                    CloseHandle(pipe_handle);
-                    if !sei.hProcess.is_null() {
-                        CloseHandle(sei.hProcess);
+        let (tx, rx) = mpsc::channel::<std::result::Result<(), std::io::Error>>();
+        let raw_pipe = pipe_handle as usize;
+        let connect_thread = thread::spawn(move || {
+            let handle = raw_pipe as HANDLE;
+            let connected = unsafe { ConnectNamedPipe(handle, ptr::null_mut()) };
+            if connected == 0 {
+                let err = std::io::Error::last_os_error();
+                // ERROR_PIPE_CONNECTED (535) means the client connected before ConnectNamedPipe ran.
+                if err.raw_os_error() != Some(535) {
+                    let _ = tx.send(Err(err));
+                    return;
+                }
+            }
+            let _ = tx.send(Ok(()));
+        });
+
+        loop {
+            match rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(Ok(())) => {
+                    let _ = connect_thread.join();
+                    break;
+                }
+                Ok(Err(err)) => {
+                    let _ = connect_thread.join();
+                    unsafe {
+                        CloseHandle(pipe_handle);
+                        if !sei.hProcess.is_null() {
+                            CloseHandle(sei.hProcess);
+                        }
+                    }
+                    return Err(CoreError::Elevation(format!(
+                        "elevated worker failed to connect to pipe: {err}"
+                    )));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = connect_thread.join();
+                    unsafe {
+                        CloseHandle(pipe_handle);
+                        if !sei.hProcess.is_null() {
+                            CloseHandle(sei.hProcess);
+                        }
+                    }
+                    return Err(CoreError::Elevation(
+                        "elevated worker pipe waiter exited unexpectedly".to_string(),
+                    ));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if !sei.hProcess.is_null()
+                        && unsafe { WaitForSingleObject(sei.hProcess, 0) } == WAIT_OBJECT_0
+                    {
+                        let mut exit_code: u32 = 0;
+                        unsafe {
+                            GetExitCodeProcess(sei.hProcess, &mut exit_code);
+                        }
+                        // Unblock ConnectNamedPipe by briefly connecting locally so the helper thread exits cleanly.
+                        let _ = OpenOptions::new().read(true).write(true).open(&pipe_name);
+                        let _ = connect_thread.join();
+                        unsafe {
+                            CloseHandle(pipe_handle);
+                            CloseHandle(sei.hProcess);
+                        }
+                        return Err(CoreError::Elevation(format!(
+                            "elevated worker exited before connecting (exit code {exit_code})"
+                        )));
                     }
                 }
-                return Err(CoreError::Elevation(format!(
-                    "elevated worker failed to connect to pipe: {err}"
-                )));
             }
         }
 

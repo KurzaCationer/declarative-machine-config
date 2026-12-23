@@ -7,7 +7,7 @@ use dmc_core::provider::{
     ApplyOutcome, InspectState, PlannedAction, PlannedActionKind, Provider, ProviderContext,
     ProviderHealth,
 };
-use dmc_core::state::LedgerEntry;
+use dmc_core::state::LocalStateEntry;
 use dmc_core::{CoreError, Result};
 
 use super::bootstrap::{BootstrapPrompter, DefaultBootstrapPrompter, declined_bootstrap_error};
@@ -106,7 +106,7 @@ impl Provider for AurProvider {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<InspectState> {
         let pkg = resource.resource_id().item_id().to_string();
         let query_tool = if ctx.runner.which("pacman").is_some() {
@@ -118,7 +118,7 @@ impl Provider for AurProvider {
             .runner
             .run(&CommandSpec::new(query_tool, ["-Q", &pkg]))?;
         if out.success() {
-            if ledger_entry.is_some() {
+            if local_state_entry.is_some() {
                 Ok(InspectState::PresentMatching {
                     content_hash: None,
                     metadata: BTreeMap::new(),
@@ -138,11 +138,11 @@ impl Provider for AurProvider {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> Result<PlannedAction> {
         let helper = ctx.aur_helper;
-        let (kind, reason) = match (observed, ledger_entry) {
+        let (kind, reason) = match (observed, local_state_entry) {
             (InspectState::Absent, Some(e)) if e.provenance == Provenance::Installed => (
                 PlannedActionKind::Reinstall,
                 format!("managed AUR package missing; reinstalling via {helper}"),
@@ -175,7 +175,7 @@ impl Provider for AurProvider {
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         _action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
         let pkg = resource.resource_id().item_id().to_string();
         let helper = self.ensure_helper(ctx)?;
@@ -196,17 +196,17 @@ impl Provider for AurProvider {
             });
         }
 
-        let provenance = ledger_entry
+        let provenance = local_state_entry
             .map(|e| e.provenance)
             .unwrap_or(Provenance::Installed);
         Ok(ApplyOutcome::Changed {
-            entry: Some(LedgerEntry::new("aur", &pkg, provenance)),
+            entry: Some(LocalStateEntry::new("aur", &pkg, provenance)),
             message: format!("installed aur:{pkg} via {helper}"),
             backup_path: None,
         })
     }
 
-    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LedgerEntry) -> Result<ApplyOutcome> {
+    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LocalStateEntry) -> Result<ApplyOutcome> {
         let helper = ctx.aur_helper;
         let mut args = vec!["-Rs"];
         if ctx.yes {

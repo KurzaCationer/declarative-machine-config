@@ -122,5 +122,8 @@ test "$REQ_AFTER_FIRST" -eq 2
 sh scripts/install.sh --version 0.1.0 --install-dir "$TMP/install-bin" --download-base-url "http://127.0.0.1:$PORT" | grep -q "skipping download"
 REQ_AFTER_SECOND="$(wc -l < "$TMP/req.log")"
 test "$REQ_AFTER_SECOND" -eq "$REQ_AFTER_FIRST"
+REINIT_OUT="$(sh scripts/install.sh --version 0.1.0 --install-dir "$TMP/install-bin" --download-base-url "http://127.0.0.1:$PORT" --repo-url https://example.invalid/dmc-state --dry-run)"
+echo "$REINIT_OUT" | grep -q "skipping download"
+echo "$REINIT_OUT" | grep -q "would run .* init https://example.invalid/dmc-state"
 "$DMC" self-update --version 0.2.0 --base-url "http://127.0.0.1:$PORT" --target-exe "$TMP/self-updated-dmc" | grep -q "0.1.0 -> 0.2.0"
 test -x "$TMP/self-updated-dmc"

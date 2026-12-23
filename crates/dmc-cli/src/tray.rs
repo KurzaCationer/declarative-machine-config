@@ -62,7 +62,7 @@ impl TrayView {
                     status.behind_commits
                 )
             }
-            SyncHealth::Dirty => format!("Local config repo has uncommitted edits{pause_suffix}"),
+            SyncHealth::Dirty => format!("Local state repo has uncommitted edits{pause_suffix}"),
             SyncHealth::Drift => format!(
                 "{} pending action(s), {} orphan(s){pause_suffix}",
                 status.pending_actions, status.orphan_count
@@ -515,7 +515,7 @@ mod linux_tray {
     }
 
     pub fn run(ctx: TrayContext) -> Result<()> {
-        let runner = SystemCommandRunner;
+        let runner = SystemCommandRunner::default();
         let initial_view = ctx.refresh_view(&runner, false)?;
         let (tx, rx) = mpsc::channel();
         let tray = DmcSniTray {
@@ -760,7 +760,7 @@ mod windows_tray {
             }
             CMD_TOGGLE_PAUSE => {
                 if ctx.toggle_pause().is_ok() {
-                    let runner = SystemCommandRunner;
+                    let runner = SystemCommandRunner::default();
                     let view = ctx.current_view(&runner);
                     WINDOW_STATE.with(|slot| {
                         if let Some(st) = slot.borrow().as_ref()
@@ -856,7 +856,7 @@ mod windows_tray {
     }
 
     pub fn run(ctx: TrayContext) -> Result<()> {
-        let runner = SystemCommandRunner;
+        let runner = SystemCommandRunner::default();
         let initial_view = ctx.refresh_view(&runner, false)?;
         let shared_view = Arc::new(Mutex::new(initial_view));
 
@@ -921,7 +921,7 @@ mod windows_tray {
         let worker_shared = Arc::clone(&shared_view);
         let interval = Duration::from_secs(u64::from(ctx.interval_minutes.max(1)) * 60);
         let worker = thread::spawn(move || {
-            let runner = SystemCommandRunner;
+            let runner = SystemCommandRunner::default();
             loop {
                 match worker_rx.recv_timeout(interval) {
                     Ok(WorkerSignal::CheckNow) => {

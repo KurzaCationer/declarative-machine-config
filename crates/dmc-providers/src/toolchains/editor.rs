@@ -4,7 +4,7 @@ use dmc_core::provider::{
     ApplyOutcome, InspectState, PlannedAction, PlannedActionKind, Provider, ProviderContext,
     ProviderHealth,
 };
-use dmc_core::state::LedgerEntry;
+use dmc_core::state::LocalStateEntry;
 use dmc_core::{CoreError, Result};
 
 use super::{plan_toolchain_action, present_state};
@@ -56,7 +56,7 @@ impl Provider for EditorExtensionProvider {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<InspectState> {
         if ctx.runner.which(self.cli_binary).is_none() {
             return Ok(InspectState::Absent);
@@ -71,7 +71,7 @@ impl Provider for EditorExtensionProvider {
             .lines()
             .any(|line| line.trim().eq_ignore_ascii_case(&ext));
         if out.success() && found {
-            Ok(present_state(ledger_entry))
+            Ok(present_state(local_state_entry))
         } else {
             Ok(InspectState::Absent)
         }
@@ -81,13 +81,13 @@ impl Provider for EditorExtensionProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> Result<PlannedAction> {
         Ok(plan_toolchain_action(
             self.provider_id,
             resource,
-            ledger_entry,
+            local_state_entry,
             observed,
             "install extension",
         ))
@@ -98,7 +98,7 @@ impl Provider for EditorExtensionProvider {
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         _action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
         let ext = resource.resource_id().item_id().to_string();
         let out = ctx.runner.run(&CommandSpec::new(
@@ -116,17 +116,17 @@ impl Provider for EditorExtensionProvider {
                 ),
             });
         }
-        let provenance = ledger_entry
+        let provenance = local_state_entry
             .map(|e| e.provenance)
             .unwrap_or(Provenance::Installed);
         Ok(ApplyOutcome::Changed {
-            entry: Some(LedgerEntry::new(self.provider_id, &ext, provenance)),
+            entry: Some(LocalStateEntry::new(self.provider_id, &ext, provenance)),
             message: format!("installed {}:{ext}", self.provider_id),
             backup_path: None,
         })
     }
 
-    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LedgerEntry) -> Result<ApplyOutcome> {
+    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LocalStateEntry) -> Result<ApplyOutcome> {
         let out = ctx.runner.run(&CommandSpec::new(
             self.cli_binary,
             ["--uninstall-extension", &entry.id],

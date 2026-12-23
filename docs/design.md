@@ -8,8 +8,8 @@ This document records the agreed implementation design, safety invariants, testi
 
 - **`declarative-machine-config` (this repo)**: Single self-contained Rust CLI binary (`dmc`). Checksum-verified release binaries are published via GitHub Releases.
 - **`declarative-machine-config-validate-action`** *(sibling repo under the parent dev folder, created at Milestone 1)*: Composite GitHub Action that downloads a pinned/versioned `dmc` release binary and runs `dmc validate`.
-- **User's Config Repository** *(separate external GitHub repo, public or private)*: Cloned locally to `~/.dmc/repo` (`%USERPROFILE%\.dmc\repo` on Windows 11) by default, overridable via `dmc init --repo-dir <path>`.
-- **Self-hosted 1-command bootstrap**: This repo ships ready-to-host static scripts (`scripts/install.sh` for Arch/Linux and `scripts/install.ps1` for Windows 11) with configurable defaults (release repo + optional default **Config Repository** URL).
+- **User's State Repository** *(separate external GitHub repo, public or private)*: Cloned locally to `~/.dmc/repo` (`%USERPROFILE%\.dmc\repo` on Windows 11) by default, overridable via `dmc init --repo-dir <path>`.
+- **Self-hosted 1-command bootstrap**: This repo ships ready-to-host static scripts (`scripts/install.sh` for Arch/Linux and `scripts/install.ps1` for Windows 11) with configurable defaults (release repo + optional default **State Repository** URL).
   - Scripts must inspect `dmc --version` before downloading and **never redownload an already-installed matching version**.
 - **Self-updates**: `dmc self-update` downloads, checksum-verifies, and atomically swaps the binary from GitHub Releases (using rename-and-replace on Windows for locked `.exe` files).
 
@@ -23,12 +23,12 @@ This document records the agreed implementation design, safety invariants, testi
 
 ---
 
-## 3. Config Repository Layout, Composition & Validation
+## 3. State Repository Layout, Composition & Validation
 
 - **Manifests & templating**: TOML manifests (`machines/<id>.toml`, `profiles/<name>/profile.toml`) backed by a generated JSON Schema for editor validation/autocomplete, and MiniJinja (Jinja2 syntax) for dotfile templates (see [ADR 0003](./adr/0003-toml-minijinja-colocated-profiles.md)).
 - **File placement**: Dotfiles live colocated inside each **Profile** (`profiles/<name>/files/...`) alongside an optional shared root `files/`.
 - **Composition**:
-  - **Machines** are declaratively defined in the **Config Repository** (dual-booting Arch and Windows 11 on one PC = two distinct **Machines**).
+  - **Machines** are declaratively defined in the **State Repository** (dual-booting Arch and Windows 11 on one PC = two distinct **Machines**).
   - **Machines** activate one or more composable **Profiles** (which may include child **Profiles** and declare OS/platform conditionals).
   - **Machines** support an `exclude` list to opt out of specific **Resources** pulled in by an active **Profile**.
   - Packages are declared explicitly per **Provider** in v1 (a user-defined Package Catalog is deferred to Tier-2 / post-v1).
@@ -42,15 +42,15 @@ This document records the agreed implementation design, safety invariants, testi
 
 ---
 
-## 4. State Ledger & Provenance Rules
+## 4. Local State & Provenance Rules
 
-- **Location & format**: Human-inspectable local JSON file stored outside the **Config Repository** (`~/.local/share/dmc/state.json` on Arch Linux; `%LOCALAPPDATA%\dmc\state.json` on Windows 11).
+- **Location & format**: Human-inspectable local JSON file stored outside the **State Repository** (`~/.local/share/dmc/state.json` on Arch Linux; `%LOCALAPPDATA%\dmc\state.json` on Windows 11).
 - **Crash safety**: Persisted **incrementally after each individual Resource operation** via atomic temp-file write + rename so an interrupted **Sync** never loses `installed` **Provenance** for already-applied items.
-- **Provenance invariants** (see [ADR 0002](./adr/0002-provenance-tracked-local-state-ledger.md)):
+- **Provenance invariants** (see [ADR 0002](./adr/0002-provenance-tracked-local-state.md)):
   - Every **Provider** inspects live state *before* applying so items already present are recorded as `pre-existing` and never removed on prune.
   - Tool-created **Orphans** removed from config are planned for removal by default (shown in plan confirmation; supports `--dry-run` and `--yes`).
   - Manually uninstalled managed **Resources** still declared in config plan `+ reinstall` on the next **Sync**.
-  - Plaintext secrets are never written to the **State Ledger** or logs (only rendered content hashes).
+  - Plaintext secrets are never written to **Local State** or logs (only rendered content hashes).
 
 ---
 
@@ -79,16 +79,16 @@ Every **Sync** executes in seven deterministic phases:
 - **Bootstrapping missing package managers**: When a **Machine** declares a missing package manager (`paru`/`yay`, `scoop`, `choco`), prompt before bootstrapping. If the user declines during `init`, cancel cleanly and instruct them to re-run the bootstrap URL command when ready.
 - **Dotfiles**:
   - Copy/render by default; opt-in `mode = "symlink"` for static, non-templated paths.
-  - Native **Drift** tracking via rendered content hashes in the **State Ledger**.
+  - Native **Drift** tracking via rendered content hashes in **Local State**.
   - On local dotfile **Drift** during `dmc sync`, display a unified diff and prompt: `[O]verwrite` (saving a local backup first), `[C]apture` (static files only), `[M]erge` (3-way merge via stored base snapshot / `$EDITOR`), or `[S]kip`.
   - Templated `.tmpl` sources cannot be blindly overwritten by `dmc capture` from rendered output; show the diff and offer `dmc edit` instead.
-  - `dmc capture` and `dmc edit` modify the local **Config Repository** checkout and leave git commits/pushes to the user (with optional `dmc git <args>` passthrough).
+  - `dmc capture` and `dmc edit` modify the local **State Repository** checkout and leave git commits/pushes to the user (with optional `dmc git <args>` passthrough).
 - **Secrets**:
   - Official Proton Pass CLI (`pass-cli`) via `{{ secret("pass://Vault/Item/Field") }}` in MiniJinja templates, cached in memory for the duration of a single **Sync**.
   - Built-in native `age` decryption for encrypted `.age` files in git; the `age` private key may come from a local key file, passphrase, SSH key, or a `pass://` Proton Pass reference.
 - **Managed directories**: Only remove tool-created directories on prune if completely empty; skip with a notice if non-empty.
 - **Clonable git repositories**: Clone when missing; optionally fast-forward pull only when `update = "ff-only"` is configured **and** the working tree is clean (never reset or overwrite dirty work); never delete local git checkouts on prune (untrack + warn).
-- **OS settings**: Store prior values/enablement states in the **State Ledger** for Windows Registry (`HKCU`/`HKLM`), User/Machine Env & `PATH`, Linux `systemd` (`--user` & system), and `/etc` files so pruning restores prior state if pre-existing or removes if tool-created.
+- **OS settings**: Store prior values/enablement states in **Local State** for Windows Registry (`HKCU`/`HKLM`), User/Machine Env & `PATH`, Linux `systemd` (`--user` & system), and `/etc` files so pruning restores prior state if pre-existing or removes if tool-created.
 - **Escape hatches**: Idempotent **Task** (`check`, `apply`, optional `remove`, `elevated`) and deduplicated `on_change` **Hook**.
 
 ---
@@ -103,13 +103,13 @@ Every **Sync** executes in seven deterministic phases:
 | `dmc sync [--dry-run] [--yes] [--no-pull\|--offline] [--only <provider\|profile>]` | Fast-forward pull when `~/.dmc/repo` is clean (or apply dirty local working tree with notice), plan, confirm, and converge |
 | `dmc diff` | Show full planned actions and unified file diffs without applying |
 | `dmc status [--format human\|json\|waybar\|prompt]` | Read-only **Drift** & **Sync Status** output |
-| `dmc capture <path\|package> [--profile <name>]` | Pull local edits or untracked files/packages into the **Config Repository** |
+| `dmc capture <path\|package> [--profile <name>]` | Pull local edits or untracked files/packages into the **State Repository** |
 | `dmc edit <path>` | Open backing source file or `.tmpl` in `$EDITOR` and offer to apply |
 | `dmc validate [--strict]` | Offline full-repo validation (local, pre-commit, and CI) |
 | `dmc upgrade` | Explicit native package upgrades across configured **Providers** |
 | `dmc tray` | Run the native desktop status tray icon |
-| `dmc doctor` | Check **Provider** health, `pass-cli` auth, elevation, and **State Ledger** integrity |
-| `dmc repo-path` / `dmc git <args>` | Print local **Config Repository** path / passthrough git commands in repo |
+| `dmc doctor` | Check **Provider** health, `pass-cli` auth, elevation, and **Local State** integrity |
+| `dmc repo-path` / `dmc git <args>` | Print local **State Repository** path / passthrough git commands in repo |
 | `dmc self-update` | Checksum-verified binary update from GitHub Releases |
 
 ### Out-of-Sync Indicator
@@ -133,7 +133,7 @@ To allow Milestones 2 and 3 to expand additively without rewriting code or disca
 
 - **Layer 1 — Pure engine & invariant tests (Fake Providers)**: Verify **Profile** graph resolution, single-override collision rules, `exclude` lists, variable layering, `installed` vs. `pre-existing` pruning, and mid-sync crash recovery. OS-agnostic and permanent across all milestones.
 - **Layer 2 — Cross-platform Provider unit tests (`CommandRunner` seam)**: Verify exact CLI invocations and output parsing for `pacman`, `paru`/`yay`, `winget`, `scoop`, `choco`, `pass-cli`, `systemctl`, and `git` on any host OS.
-- **Layer 3 — Real temp-directory I/O & black-box CLI contract tests (`TempDir` + `assert_cmd`)**: Test dotfiles rendering/symlinks/3-way merge/capture, directories, git clones, `age` encryption, and atomic **State Ledger** writes against real temporary filesystems, asserting on exit codes, structured JSON, and resulting files rather than fragile ANSI/human prose.
+- **Layer 3 — Real temp-directory I/O & black-box CLI contract tests (`TempDir` + `assert_cmd`)**: Test dotfiles rendering/symlinks/3-way merge/capture, directories, git clones, `age` encryption, and atomic **Local State** writes against real temporary filesystems, asserting on exit codes, structured JSON, and resulting files rather than fragile ANSI/human prose.
 - **Layer 4 — Real OS smoke tests (GitHub Actions matrix)**: `archlinux` container + `windows-latest` runner execute real end-to-end smoke checks (`pacman`, `winget`/`scoop`, dotfiles, idempotent `install.sh`/`install.ps1`). Each milestone appends new provider smoke cases to the same matrix.
 
 ---
@@ -144,7 +144,7 @@ To allow Milestones 2 and 3 to expand additively without rewriting code or disca
 - Cargo workspace and stable core traits (`Provider`, `SecretResolver`, `CommandRunner`, `SyncStatus`).
 - TOML manifest parser, **Profile** graph resolver, variable layering, JSON Schema generator, and offline `dmc validate [--strict]`.
 - Sibling repository `declarative-machine-config-validate-action` (downloads versioned `dmc` and runs `dmc validate`).
-- Atomic incremental JSON **State Ledger** with per-resource **Provenance**.
+- Atomic incremental JSON **Local State** with per-resource **Provenance**.
 - Native dotfiles engine (MiniJinja templates, copy + opt-in symlink, backups, interactive diff/overwrite/capture/merge, `dmc capture`, `dmc edit`).
 - Tier-1 system package **Providers**: Arch `pacman` + AUR (`paru`/`yay`), Windows `winget` + `scoop` (with buckets) + `choco`, with prompt-before-bootstrap handling.
 - Batched single-prompt elevation (`sudo` on Arch, single UAC self-worker on Windows 11).

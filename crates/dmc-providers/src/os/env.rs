@@ -8,7 +8,7 @@ use dmc_core::provider::{
     ApplyOutcome, InspectState, PlannedAction, PlannedActionKind, Provider, ProviderContext,
     ProviderHealth,
 };
-use dmc_core::state::{LedgerEntry, hash_bytes};
+use dmc_core::state::{LocalStateEntry, hash_bytes};
 use dmc_core::{CoreError, OsScope, Result};
 
 use super::registry::{add_reg_value, delete_reg_value, query_reg_value};
@@ -26,7 +26,7 @@ fn win_env_key(scope: OsScope) -> &'static str {
     }
 }
 
-fn entry_is_privileged(entry: &LedgerEntry) -> bool {
+fn entry_is_privileged(entry: &LocalStateEntry) -> bool {
     entry
         .metadata
         .get("scope")
@@ -143,11 +143,11 @@ impl Provider for EnvVarProvider {
         }
     }
 
-    fn prune_requires_elevation(&self, entry: &LedgerEntry) -> bool {
+    fn prune_requires_elevation(&self, entry: &LocalStateEntry) -> bool {
         entry_is_privileged(entry)
     }
 
-    fn can_prune_pre_existing(&self, entry: &LedgerEntry) -> bool {
+    fn can_prune_pre_existing(&self, entry: &LocalStateEntry) -> bool {
         entry
             .metadata
             .get("prior_modified")
@@ -159,7 +159,7 @@ impl Provider for EnvVarProvider {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<InspectState> {
         let DesiredResource::EnvVar(env) = resource else {
             return Err(CoreError::Provider {
@@ -177,7 +177,7 @@ impl Provider for EnvVarProvider {
             return match query_reg_value(ctx.runner, key, &env.name)? {
                 None => Ok(InspectState::Absent),
                 Some(live) if live.raw_data == env.value => {
-                    if ledger_entry.is_some() {
+                    if local_state_entry.is_some() {
                         Ok(InspectState::PresentMatching {
                             content_hash: None,
                             metadata: BTreeMap::new(),
@@ -205,7 +205,7 @@ impl Provider for EnvVarProvider {
         let expected = format_env_dropin(&env.name, &env.value);
         let actual = std::fs::read_to_string(&path).map_err(|e| CoreError::io(&path, e))?;
         if actual == expected {
-            if ledger_entry.is_some() {
+            if local_state_entry.is_some() {
                 Ok(InspectState::PresentMatching {
                     content_hash: Some(hash_bytes(actual.as_bytes())),
                     metadata: BTreeMap::new(),
@@ -230,14 +230,14 @@ impl Provider for EnvVarProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> Result<PlannedAction> {
         let elevated = match resource {
             DesiredResource::EnvVar(e) => e.scope.is_privileged(),
             _ => false,
         };
-        let (kind, reason, diff) = match (observed, ledger_entry) {
+        let (kind, reason, diff) = match (observed, local_state_entry) {
             (InspectState::Absent, Some(e)) if e.provenance == Provenance::Installed => (
                 PlannedActionKind::Reinstall,
                 "managed env var missing; recreating".to_string(),
@@ -275,7 +275,7 @@ impl Provider for EnvVarProvider {
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         _action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
         let DesiredResource::EnvVar(env) = resource else {
             return Err(CoreError::Provider {
@@ -285,7 +285,8 @@ impl Provider for EnvVarProvider {
             });
         };
         let elevated = env.scope.is_privileged();
-        let mut entry = LedgerEntry::new("os-env", env.canonical_item_id(), Provenance::Installed);
+        let mut entry =
+            LocalStateEntry::new("os-env", env.canonical_item_id(), Provenance::Installed);
         entry.metadata.insert(
             "scope".into(),
             serde_json::Value::String(env.scope.as_str().to_string()),
@@ -304,7 +305,7 @@ impl Provider for EnvVarProvider {
             add_reg_value(ctx.runner, key, &env.name, reg_type, &env.value, elevated)?;
             broadcast_env_change(!self.suppress_broadcast);
 
-            let (provenance, prior, prior_modified) = if let Some(prev) = ledger_entry
+            let (provenance, prior, prior_modified) = if let Some(prev) = local_state_entry
                 && let Some(saved) = prev.metadata.get("prior").cloned()
             {
                 let pm = prev
@@ -353,7 +354,7 @@ impl Provider for EnvVarProvider {
 
         let path = unix_env_dropin_path(ctx.home_dir, env, self.etc_root.as_deref());
         let existed = path.exists();
-        let (provenance, prior, prior_modified) = if let Some(prev) = ledger_entry
+        let (provenance, prior, prior_modified) = if let Some(prev) = local_state_entry
             && let Some(saved) = prev.metadata.get("prior").cloned()
         {
             let pm = prev
@@ -405,7 +406,7 @@ impl Provider for EnvVarProvider {
         })
     }
 
-    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LedgerEntry) -> Result<ApplyOutcome> {
+    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LocalStateEntry) -> Result<ApplyOutcome> {
         let elevated = entry_is_privileged(entry);
         let backend = entry
             .metadata
@@ -551,7 +552,7 @@ impl Provider for PathEntryProvider {
         }
     }
 
-    fn prune_requires_elevation(&self, entry: &LedgerEntry) -> bool {
+    fn prune_requires_elevation(&self, entry: &LocalStateEntry) -> bool {
         entry_is_privileged(entry)
     }
 
@@ -559,7 +560,7 @@ impl Provider for PathEntryProvider {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<InspectState> {
         let DesiredResource::PathEntry(p) = resource else {
             return Err(CoreError::Provider {
@@ -582,7 +583,7 @@ impl Provider for PathEntryProvider {
             let want = norm_win_path_entry(&p.entry);
             let present = entries.iter().any(|e| norm_win_path_entry(e) == want);
             return if present {
-                if ledger_entry.is_some() {
+                if local_state_entry.is_some() {
                     Ok(InspectState::PresentMatching {
                         content_hash: None,
                         metadata: BTreeMap::new(),
@@ -605,7 +606,7 @@ impl Provider for PathEntryProvider {
         let expected = format!("PATH=\"${{PATH}}:{}\"\n", p.entry);
         let actual = std::fs::read_to_string(&path).map_err(|e| CoreError::io(&path, e))?;
         if actual == expected {
-            if ledger_entry.is_some() {
+            if local_state_entry.is_some() {
                 Ok(InspectState::PresentMatching {
                     content_hash: None,
                     metadata: BTreeMap::new(),
@@ -630,14 +631,14 @@ impl Provider for PathEntryProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> Result<PlannedAction> {
         let elevated = match resource {
             DesiredResource::PathEntry(p) => p.scope.is_privileged(),
             _ => false,
         };
-        let (kind, reason) = match (observed, ledger_entry) {
+        let (kind, reason) = match (observed, local_state_entry) {
             (InspectState::Absent, Some(e)) if e.provenance == Provenance::Installed => (
                 PlannedActionKind::Reinstall,
                 "managed PATH entry missing; re-adding".to_string(),
@@ -671,7 +672,7 @@ impl Provider for PathEntryProvider {
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         _action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
         let DesiredResource::PathEntry(p) = resource else {
             return Err(CoreError::Provider {
@@ -681,10 +682,10 @@ impl Provider for PathEntryProvider {
             });
         };
         let elevated = p.scope.is_privileged();
-        let provenance = ledger_entry
+        let provenance = local_state_entry
             .map(|e| e.provenance)
             .unwrap_or(Provenance::Installed);
-        let mut entry = LedgerEntry::new("os-path", p.canonical_item_id(), provenance);
+        let mut entry = LocalStateEntry::new("os-path", p.canonical_item_id(), provenance);
         entry.metadata.insert(
             "scope".into(),
             serde_json::Value::String(p.scope.as_str().to_string()),
@@ -743,7 +744,7 @@ impl Provider for PathEntryProvider {
         })
     }
 
-    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LedgerEntry) -> Result<ApplyOutcome> {
+    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LocalStateEntry) -> Result<ApplyOutcome> {
         let elevated = entry_is_privileged(entry);
         let backend = entry
             .metadata

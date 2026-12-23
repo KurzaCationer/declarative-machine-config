@@ -5,7 +5,7 @@ use dmc_core::provider::{
     ApplyOutcome, InspectState, PlannedAction, PlannedActionKind, Provider, ProviderContext,
     ProviderHealth,
 };
-use dmc_core::state::LedgerEntry;
+use dmc_core::state::LocalStateEntry;
 use dmc_core::{CoreError, Result};
 
 /// Escape-hatch idempotent Task Provider (`check`, `apply`, optional `remove`, `elevated`).
@@ -28,7 +28,7 @@ impl Provider for TaskProvider {
         }
     }
 
-    fn prune_requires_elevation(&self, entry: &LedgerEntry) -> bool {
+    fn prune_requires_elevation(&self, entry: &LocalStateEntry) -> bool {
         let has_remove = entry
             .metadata
             .get("remove")
@@ -46,7 +46,7 @@ impl Provider for TaskProvider {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<InspectState> {
         let DesiredResource::Task(task) = resource else {
             return Err(CoreError::Provider {
@@ -74,7 +74,7 @@ impl Provider for TaskProvider {
         );
         let out = ctx.runner.run(&spec)?;
         if out.success() {
-            if ledger_entry.is_some() {
+            if local_state_entry.is_some() {
                 Ok(InspectState::PresentMatching {
                     content_hash: None,
                     metadata: BTreeMap::new(),
@@ -94,14 +94,14 @@ impl Provider for TaskProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> Result<PlannedAction> {
         let elevated = match resource {
             DesiredResource::Task(t) => t.elevated,
             _ => false,
         };
-        let (kind, reason) = match (observed, ledger_entry) {
+        let (kind, reason) = match (observed, local_state_entry) {
             (InspectState::Absent, Some(e)) if e.provenance == Provenance::Installed => (
                 PlannedActionKind::Reinstall,
                 "task check failed; re-applying".to_string(),
@@ -139,7 +139,7 @@ impl Provider for TaskProvider {
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         _action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
         let DesiredResource::Task(task) = resource else {
             return Err(CoreError::Provider {
@@ -166,10 +166,10 @@ impl Provider for TaskProvider {
                 ),
             });
         }
-        let provenance = ledger_entry
+        let provenance = local_state_entry
             .map(|e| e.provenance)
             .unwrap_or(Provenance::Installed);
-        let mut entry = LedgerEntry::new("task", &task.name, provenance);
+        let mut entry = LocalStateEntry::new("task", &task.name, provenance);
         entry
             .metadata
             .insert("elevated".into(), serde_json::Value::Bool(task.elevated));
@@ -190,7 +190,7 @@ impl Provider for TaskProvider {
         })
     }
 
-    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LedgerEntry) -> Result<ApplyOutcome> {
+    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LocalStateEntry) -> Result<ApplyOutcome> {
         let Some(remove_cmd) = entry
             .metadata
             .get("remove")

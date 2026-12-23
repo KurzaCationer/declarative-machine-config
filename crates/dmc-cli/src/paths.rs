@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 
-/// Local machine pointer config stored outside the Config Repository (`<state_dir>/config.toml`).
+/// Local machine pointer config stored outside the State Repository (`<state_dir>/config.toml`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LocalConfig {
     pub machine_id: Option<String>,

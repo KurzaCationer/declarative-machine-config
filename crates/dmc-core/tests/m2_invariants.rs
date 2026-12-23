@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex};
 use dmc_core::command::CommandOutput;
 use dmc_core::test_support::FakeCommandRunner;
 use dmc_core::{
-    ApplyOutcome, DesiredResource, ElevationSession, ExecutionPhase, InspectState, LedgerEntry,
-    PlaceholderSecretResolver, PlannedAction, PlannedActionKind, Provenance, Provider,
-    ProviderContext, ResourceId, StateLedger, SyncOptions, ValidationOptions, WorkerRequest,
+    ApplyOutcome, DesiredResource, ElevationSession, ExecutionPhase, InspectState, LocalState,
+    LocalStateEntry, PlaceholderSecretResolver, PlannedAction, PlannedActionKind, Provenance,
+    Provider, ProviderContext, ResourceId, SyncOptions, ValidationOptions, WorkerRequest,
     WorkerResponse, build_plan, execute_plan, resolve_machine_from_repo, validate_repo,
 };
 use tempfile::TempDir;
@@ -62,7 +62,7 @@ impl Provider for MockProvider {
         false
     }
 
-    fn can_prune_pre_existing(&self, entry: &LedgerEntry) -> bool {
+    fn can_prune_pre_existing(&self, entry: &LocalStateEntry) -> bool {
         self.allow_pre_existing_prune
             && entry
                 .metadata
@@ -75,7 +75,7 @@ impl Provider for MockProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> dmc_core::Result<InspectState> {
         let present = self
             .live
@@ -83,7 +83,7 @@ impl Provider for MockProvider {
             .unwrap()
             .contains(resource.resource_id().item_id());
         if present {
-            if ledger_entry.is_some() {
+            if local_state_entry.is_some() {
                 Ok(InspectState::PresentMatching {
                     content_hash: None,
                     metadata: BTreeMap::new(),
@@ -103,7 +103,7 @@ impl Provider for MockProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        _ledger_entry: Option<&LedgerEntry>,
+        _local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> dmc_core::Result<PlannedAction> {
         let kind = match observed {
@@ -128,7 +128,7 @@ impl Provider for MockProvider {
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         _action: &PlannedAction,
-        _ledger_entry: Option<&LedgerEntry>,
+        _local_state_entry: Option<&LocalStateEntry>,
     ) -> dmc_core::Result<ApplyOutcome> {
         let item = resource.resource_id().item_id().to_string();
         if self.fail_on.lock().unwrap().as_deref() == Some(item.as_str()) {
@@ -145,7 +145,7 @@ impl Provider for MockProvider {
         }
         self.live.lock().unwrap().insert(item.clone());
         Ok(ApplyOutcome::Changed {
-            entry: Some(LedgerEntry::new(self.id, item, Provenance::Installed)),
+            entry: Some(LocalStateEntry::new(self.id, item, Provenance::Installed)),
             message: "changed".to_string(),
             backup_path: None,
         })
@@ -154,7 +154,7 @@ impl Provider for MockProvider {
     fn prune(
         &self,
         _ctx: &ProviderContext<'_>,
-        entry: &LedgerEntry,
+        entry: &LocalStateEntry,
     ) -> dmc_core::Result<ApplyOutcome> {
         self.pruned_order
             .lock()
@@ -426,19 +426,19 @@ elevated = true
         read_only: false,
     };
 
-    let mut ledger = StateLedger::default();
+    let mut local_state = LocalState::default();
     let elev_opens = Arc::new(Mutex::new(0usize));
     let elev_reqs = Arc::new(Mutex::new(Vec::new()));
 
     // Both `a` and `b` change -> `rebuild` runs EXACTLY ONCE; `elev-reload` uses elevation.
-    let plan = build_plan(&ctx, &resolved, &ledger, &providers, None).unwrap();
+    let plan = build_plan(&ctx, &resolved, &local_state, &providers, None).unwrap();
     assert_eq!(plan.hooks.len(), 2);
     assert!(plan.has_elevated_actions());
 
     let report = execute_plan(
         &ctx,
         &plan,
-        &mut ledger,
+        &mut local_state,
         &state_path,
         &providers,
         &SyncOptions {
@@ -461,12 +461,12 @@ elevated = true
     assert_eq!(*elev_reqs.lock().unwrap(), vec!["hook:elev-reload"]);
 
     // Subsequent sync: both `a` and `b` already match -> NO hooks execute.
-    let plan2 = build_plan(&ctx, &resolved, &ledger, &providers, None).unwrap();
+    let plan2 = build_plan(&ctx, &resolved, &local_state, &providers, None).unwrap();
     assert!(plan2.hooks.is_empty());
     let report2 = execute_plan(
         &ctx,
         &plan2,
-        &mut ledger,
+        &mut local_state,
         &state_path,
         &providers,
         &SyncOptions {
@@ -483,12 +483,12 @@ elevated = true
     pacman.live.lock().unwrap().clear();
     pacman.skip_ids.lock().unwrap().insert("a".into());
     pacman.skip_ids.lock().unwrap().insert("b".into());
-    let mut empty_ledger = StateLedger::default();
-    let plan3 = build_plan(&ctx, &resolved, &empty_ledger, &providers, None).unwrap();
+    let mut empty_local_state = LocalState::default();
+    let plan3 = build_plan(&ctx, &resolved, &empty_local_state, &providers, None).unwrap();
     let report3 = execute_plan(
         &ctx,
         &plan3,
-        &mut empty_ledger,
+        &mut empty_local_state,
         &state_path,
         &providers,
         &SyncOptions {
@@ -529,23 +529,31 @@ fn reversible_os_settings_prune_in_reverse_phase_order() {
         );
     }
 
-    let mut ledger = StateLedger::default();
-    ledger.record(LedgerEntry::new("pacman", "ripgrep", Provenance::Installed));
-    ledger.record(LedgerEntry::new("mise", "node@22", Provenance::Installed));
-    ledger.record(LedgerEntry::new(
+    let mut local_state = LocalState::default();
+    local_state.record(LocalStateEntry::new(
+        "pacman",
+        "ripgrep",
+        Provenance::Installed,
+    ));
+    local_state.record(LocalStateEntry::new(
+        "mise",
+        "node@22",
+        Provenance::Installed,
+    ));
+    local_state.record(LocalStateEntry::new(
         "directory",
         "Projects",
         Provenance::Installed,
     ));
-    ledger.record(LedgerEntry::new(
+    local_state.record(LocalStateEntry::new(
         "dotfile",
         ".bashrc",
         Provenance::Installed,
     ));
-    ledger.record(LedgerEntry::new("task", "setup", Provenance::Installed));
+    local_state.record(LocalStateEntry::new("task", "setup", Provenance::Installed));
 
     // Modified pre-existing OS registry setting SHOULD be pruned (to restore prior value).
-    let mut modified_reg = LedgerEntry::new(
+    let mut modified_reg = LocalStateEntry::new(
         "os-registry",
         "HKCU\\Software\\App\\Theme",
         Provenance::PreExisting,
@@ -553,15 +561,15 @@ fn reversible_os_settings_prune_in_reverse_phase_order() {
     modified_reg
         .metadata
         .insert("prior_modified".into(), serde_json::Value::Bool(true));
-    ledger.record(modified_reg);
+    local_state.record(modified_reg);
 
     // Unmodified pre-existing OS registry setting must NOT be pruned.
-    let unmodified_reg = LedgerEntry::new(
+    let unmodified_reg = LocalStateEntry::new(
         "os-registry",
         "HKCU\\Software\\App\\Lang",
         Provenance::PreExisting,
     );
-    ledger.record(unmodified_reg);
+    local_state.record(unmodified_reg);
 
     let resolved = resolve_machine_from_repo(tmp.path(), "m1", None, &BTreeMap::new()).unwrap();
     let runner = FakeCommandRunner::new();
@@ -580,7 +588,7 @@ fn reversible_os_settings_prune_in_reverse_phase_order() {
         read_only: false,
     };
 
-    let plan = build_plan(&ctx, &resolved, &ledger, &providers, None).unwrap();
+    let plan = build_plan(&ctx, &resolved, &local_state, &providers, None).unwrap();
     assert_eq!(
         plan.skipped_pre_existing_orphans,
         vec![ResourceId::new("os-registry", "HKCU\\Software\\App\\Lang")]
@@ -589,7 +597,7 @@ fn reversible_os_settings_prune_in_reverse_phase_order() {
     let report = execute_plan(
         &ctx,
         &plan,
-        &mut ledger,
+        &mut local_state,
         &state_path,
         &providers,
         &SyncOptions {
