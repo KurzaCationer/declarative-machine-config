@@ -18,8 +18,12 @@ pub use scoop::{ScoopBucketProvider, ScoopProvider};
 pub use winget::WingetProvider;
 
 use crate::dotfiles::{ConflictResolver, DefaultConflictResolver, DotfileProvider};
+use crate::toolchains::{
+    CargoProvider, EditorExtensionProvider, MiseProvider, NpmProvider, PnpmProvider,
+    RustupComponentProvider, RustupTargetProvider, RustupToolchainProvider, UvProvider,
+};
 
-/// Build the full Milestone 1 Provider registry.
+/// Build the Provider registry (Milestone 1 + Milestone 2 Providers).
 pub fn default_provider_registry(
     conflict_resolver: Option<Arc<dyn ConflictResolver>>,
     bootstrap_prompter: Option<Arc<dyn BootstrapPrompter>>,
@@ -28,6 +32,7 @@ pub fn default_provider_registry(
     let prompter = bootstrap_prompter.unwrap_or_else(|| Arc::new(DefaultBootstrapPrompter));
 
     let mut map: BTreeMap<String, Box<dyn Provider>> = BTreeMap::new();
+    // Phase 1: System & user packages.
     map.insert("pacman".into(), Box::new(PacmanProvider));
     map.insert(
         "aur".into(),
@@ -43,6 +48,24 @@ pub fn default_provider_registry(
         Box::new(ScoopProvider::new(Arc::clone(&prompter))),
     );
     map.insert("choco".into(), Box::new(ChocoProvider::new(prompter)));
+
+    // Phase 2: Dev toolchains & editor extensions.
+    map.insert("mise".into(), Box::new(MiseProvider));
+    map.insert("rustup-toolchain".into(), Box::new(RustupToolchainProvider));
+    map.insert("rustup-component".into(), Box::new(RustupComponentProvider));
+    map.insert("rustup-target".into(), Box::new(RustupTargetProvider));
+    map.insert("cargo".into(), Box::new(CargoProvider));
+    map.insert("uv".into(), Box::new(UvProvider));
+    map.insert("npm".into(), Box::new(NpmProvider));
+    map.insert("pnpm".into(), Box::new(PnpmProvider));
+    map.insert("vscode".into(), Box::new(EditorExtensionProvider::vscode()));
+    map.insert(
+        "vscodium".into(),
+        Box::new(EditorExtensionProvider::vscodium()),
+    );
+    map.insert("cursor".into(), Box::new(EditorExtensionProvider::cursor()));
+
+    // Phase 4: Dotfiles.
     map.insert("dotfile".into(), Box::new(DotfileProvider::new(conflict)));
     map
 }
