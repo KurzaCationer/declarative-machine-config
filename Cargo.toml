@@ -22,6 +22,7 @@ clap = { version = "4.5", features = ["derive", "env"] }
 diffy = "0.4"
 directories = "6.0"
 hex = "0.4"
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
 libc = "0.2"
 minijinja = { version = "2.9", features = ["loader", "builtins"] }
 predicates = "3.1"
@@ -39,10 +40,12 @@ uuid = { version = "1.16", features = ["v4", "serde"] }
 which = "7.0"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
+    "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_Threading",
