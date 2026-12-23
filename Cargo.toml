@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dmc-core",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.88"
+repository = "https://github.com/KurzaCationer/declarative-machine-config"
+
+[workspace.dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+hex = "0.4"
+minijinja = { version = "2.9", features = ["loader", "builtins"] }
+schemars = { version = "0.8", features = ["chrono"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tempfile = "3.19"
+thiserror = "2.0"
+toml = "0.8"
+uuid = { version = "1.16", features = ["v4", "serde"] }
+which = "7.0"
