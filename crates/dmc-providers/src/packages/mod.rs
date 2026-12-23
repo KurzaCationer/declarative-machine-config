@@ -18,6 +18,11 @@ pub use scoop::{ScoopBucketProvider, ScoopProvider};
 pub use winget::WingetProvider;
 
 use crate::dotfiles::{ConflictResolver, DefaultConflictResolver, DotfileProvider};
+use crate::filesystem::{DirectoryProvider, GitRepoProvider};
+use crate::os::{
+    EnvVarProvider, EtcFileProvider, PathEntryProvider, SystemdProvider, WindowsRegistryProvider,
+};
+use crate::tasks::TaskProvider;
 use crate::toolchains::{
     CargoProvider, EditorExtensionProvider, MiseProvider, NpmProvider, PnpmProvider,
     RustupComponentProvider, RustupTargetProvider, RustupToolchainProvider, UvProvider,
@@ -65,7 +70,19 @@ pub fn default_provider_registry(
     );
     map.insert("cursor".into(), Box::new(EditorExtensionProvider::cursor()));
 
+    // Phase 3: Managed directories & clonable git repositories.
+    map.insert("directory".into(), Box::new(DirectoryProvider));
+    map.insert("git-repo".into(), Box::new(GitRepoProvider));
+
     // Phase 4: Dotfiles.
     map.insert("dotfile".into(), Box::new(DotfileProvider::new(conflict)));
+
+    // Phase 5: Reversible OS settings, services, /etc files & escape-hatch Tasks.
+    map.insert("os-registry".into(), Box::new(WindowsRegistryProvider));
+    map.insert("os-env".into(), Box::new(EnvVarProvider::default()));
+    map.insert("os-path".into(), Box::new(PathEntryProvider::default()));
+    map.insert("systemd".into(), Box::new(SystemdProvider));
+    map.insert("etc-file".into(), Box::new(EtcFileProvider::default()));
+    map.insert("task".into(), Box::new(TaskProvider));
     map
 }
