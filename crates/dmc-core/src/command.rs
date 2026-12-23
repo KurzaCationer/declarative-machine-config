@@ -18,7 +18,10 @@ pub struct CommandSpec {
 }
 
 impl CommandSpec {
-    pub fn new(program: impl Into<String>, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    pub fn new(
+        program: impl Into<String>,
+        args: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
         Self {
             program: program.into(),
             args: args.into_iter().map(Into::into).collect(),
@@ -111,9 +114,9 @@ impl CommandRunner for SystemCommandRunner {
             cmd.stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit());
-            let status = cmd
-                .status()
-                .map_err(|e| CoreError::Command(format!("failed to spawn '{}': {e}", spec.program)))?;
+            let status = cmd.status().map_err(|e| {
+                CoreError::Command(format!("failed to spawn '{}': {e}", spec.program))
+            })?;
             return Ok(CommandOutput {
                 status_code: status.code().unwrap_or(-1),
                 stdout: String::new(),
@@ -124,9 +127,9 @@ impl CommandRunner for SystemCommandRunner {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let output = cmd
-            .output()
-            .map_err(|e| CoreError::Command(format!("failed to execute '{}': {e}", spec.program)))?;
+        let output = cmd.output().map_err(|e| {
+            CoreError::Command(format!("failed to execute '{}': {e}", spec.program))
+        })?;
         Ok(CommandOutput {
             status_code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),

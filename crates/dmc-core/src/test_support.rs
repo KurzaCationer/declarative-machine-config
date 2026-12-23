@@ -85,7 +85,9 @@ impl CommandRunner for FakeCommandRunner {
         if let Some(h) = handlers.last() {
             return Ok(h(spec));
         }
-        Err(CoreError::Command(format!("unstubbed fake command: {line}")))
+        Err(CoreError::Command(format!(
+            "unstubbed fake command: {line}"
+        )))
     }
 
     fn which(&self, program: &str) -> Option<PathBuf> {

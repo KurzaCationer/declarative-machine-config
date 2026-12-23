@@ -24,7 +24,8 @@ pub use manifest::{
 };
 pub use model::{
     DesiredDotfile, DesiredPackage, DesiredResource, DesiredScoopBucket, ExecutionPhase,
-    MachineFacts, PackageProviderKind, Provenance, ResourceId, ResourceOrigin, normalize_target_path,
+    MachineFacts, PackageProviderKind, Provenance, ResourceId, ResourceOrigin,
+    normalize_target_path,
 };
 pub use provider::{
     ApplyOutcome, InspectState, PlannedAction, PlannedActionKind, Provider, ProviderContext,

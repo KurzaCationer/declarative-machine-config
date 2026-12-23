@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
-use dmc_core::model::{DesiredDotfile, DesiredResource, ExecutionPhase, Provenance, expand_target_path};
+use dmc_core::model::{
+    DesiredDotfile, DesiredResource, ExecutionPhase, Provenance, expand_target_path,
+};
 use dmc_core::provider::{
     ApplyOutcome, InspectState, PlannedAction, PlannedActionKind, Provider, ProviderContext,
     ProviderHealth,
@@ -202,17 +204,16 @@ fn prepare_desired(
     })?;
 
     // In read-only drift checks, never invoke live secret resolution (`pass-cli`).
-    let (secrets, used_placeholder) = if ctx.read_only
-        && ledger_entry.is_some_and(|e| e.contains_secrets)
-    {
-        (
-            Arc::new(PlaceholderSecretResolver) as Arc<dyn dmc_core::SecretResolver>,
-            true,
-        )
-    } else {
-        let is_ph = ctx.secrets.is_placeholder();
-        (Arc::clone(&ctx.secrets), is_ph)
-    };
+    let (secrets, used_placeholder) =
+        if ctx.read_only && ledger_entry.is_some_and(|e| e.contains_secrets) {
+            (
+                Arc::new(PlaceholderSecretResolver) as Arc<dyn dmc_core::SecretResolver>,
+                true,
+            )
+        } else {
+            let is_ph = ctx.secrets.is_placeholder();
+            (Arc::clone(&ctx.secrets), is_ph)
+        };
 
     let (rendered, uris) = render_template(&dotfile.source_rel, tmpl_text, ctx.vars, secrets)?;
     let bytes = rendered.into_bytes();
@@ -263,8 +264,7 @@ fn write_atomic_file(target_path: &Path, bytes: &[u8], executable: Option<bool>)
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let mut tmp =
-        tempfile::NamedTempFile::new_in(parent).map_err(|e| CoreError::io(parent, e))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| CoreError::io(parent, e))?;
     tmp.write_all(bytes)
         .and_then(|_| tmp.as_file().sync_all())
         .map_err(|e| CoreError::io(tmp.path(), e))?;
@@ -295,7 +295,11 @@ fn create_symlink_file(source_path: &Path, target_path: &Path) -> Result<()> {
                 target_path,
                 io::Error::new(
                     e.kind(),
-                    format!("failed to symlink {} -> {}: {e}", target_path.display(), source_path.display()),
+                    format!(
+                        "failed to symlink {} -> {}: {e}",
+                        target_path.display(),
+                        source_path.display()
+                    ),
                 ),
             )
         })
@@ -404,13 +408,12 @@ impl Provider for DotfileProvider {
         };
 
         if df.mode == DotfileMode::Symlink {
-            let expected_target = std::fs::canonicalize(&df.source_path)
-                .unwrap_or_else(|_| df.source_path.clone());
+            let expected_target =
+                std::fs::canonicalize(&df.source_path).unwrap_or_else(|_| df.source_path.clone());
             if meta.file_type().is_symlink() {
-                let link_dest = std::fs::read_link(&target_path)
-                    .map_err(|e| CoreError::io(&target_path, e))?;
-                let actual_target =
-                    std::fs::canonicalize(&link_dest).unwrap_or(link_dest.clone());
+                let link_dest =
+                    std::fs::read_link(&target_path).map_err(|e| CoreError::io(&target_path, e))?;
+                let actual_target = std::fs::canonicalize(&link_dest).unwrap_or(link_dest.clone());
                 if actual_target == expected_target || link_dest == df.source_path {
                     return if ledger_entry.is_some() {
                         Ok(InspectState::PresentMatching {
@@ -549,12 +552,7 @@ impl Provider for DotfileProvider {
                 None,
                 false,
             ),
-            (
-                InspectState::PresentDrifted {
-                    diff, reason, ..
-                },
-                _,
-            ) => (
+            (InspectState::PresentDrifted { diff, reason, .. }, _) => (
                 PlannedActionKind::Update,
                 reason.clone(),
                 diff.clone(),
@@ -593,17 +591,13 @@ impl Provider for DotfileProvider {
 
         if df.mode == DotfileMode::Symlink {
             let mut backup_path = None;
-            let provenance = ledger_entry
-                .map(|e| e.provenance)
-                .unwrap_or_else(|| {
-                    if target_path.exists()
-                        || std::fs::symlink_metadata(&target_path).is_ok()
-                    {
-                        Provenance::PreExisting
-                    } else {
-                        Provenance::Installed
-                    }
-                });
+            let provenance = ledger_entry.map(|e| e.provenance).unwrap_or_else(|| {
+                if target_path.exists() || std::fs::symlink_metadata(&target_path).is_ok() {
+                    Provenance::PreExisting
+                } else {
+                    Provenance::Installed
+                }
+            });
 
             if std::fs::symlink_metadata(&target_path).is_ok() {
                 if action.requires_interactive_prompt && !ctx.yes && ctx.interactive {
@@ -622,14 +616,13 @@ impl Provider for DotfileProvider {
                             let dest = capture_dotfile(ctx.home_dir, df)?;
                             return Ok(ApplyOutcome::Changed {
                                 entry: Some(make_dotfile_entry(
-                                    df,
-                                    provenance,
-                                    None,
-                                    None,
-                                    false,
-                                    None,
+                                    df, provenance, None, None, false, None,
                                 )),
-                                message: format!("captured {} -> {}", df.target_normalized, dest.display()),
+                                message: format!(
+                                    "captured {} -> {}",
+                                    df.target_normalized,
+                                    dest.display()
+                                ),
                                 backup_path: None,
                             });
                         }
@@ -649,7 +642,11 @@ impl Provider for DotfileProvider {
             create_symlink_file(&df.source_path, &target_path)?;
             return Ok(ApplyOutcome::Changed {
                 entry: Some(make_dotfile_entry(df, provenance, None, None, false, None)),
-                message: format!("symlinked {} -> {}", df.target_normalized, df.source_path.display()),
+                message: format!(
+                    "symlinked {} -> {}",
+                    df.target_normalized,
+                    df.source_path.display()
+                ),
                 backup_path,
             });
         }
@@ -657,17 +654,21 @@ impl Provider for DotfileProvider {
         // Copy / rendered mode.
         let desired = prepare_desired(ctx, df, ledger_entry)?;
         let target_exists = target_path.exists();
-        let provenance = ledger_entry.map(|e| e.provenance).unwrap_or(if target_exists {
-            Provenance::PreExisting
-        } else {
-            Provenance::Installed
-        });
+        let provenance = ledger_entry
+            .map(|e| e.provenance)
+            .unwrap_or(if target_exists {
+                Provenance::PreExisting
+            } else {
+                Provenance::Installed
+            });
 
         let mut backup_path = None;
         if target_exists && action.kind == PlannedActionKind::Update {
             let base_bytes = ledger_entry
                 .and_then(|e| e.base_snapshot_hash.as_deref())
-                .and_then(|h| std::fs::read(StateLedger::base_snapshot_path(ctx.state_dir, h)).ok());
+                .and_then(|h| {
+                    std::fs::read(StateLedger::base_snapshot_path(ctx.state_dir, h)).ok()
+                });
             let choice = if ctx.yes {
                 ConflictChoice::Overwrite
             } else if ctx.interactive {
@@ -733,7 +734,10 @@ impl Provider for DotfileProvider {
                                 Some(resolved) => resolved,
                                 None => {
                                     return Ok(ApplyOutcome::Skipped {
-                                        message: format!("aborted merge for {}", df.target_normalized),
+                                        message: format!(
+                                            "aborted merge for {}",
+                                            df.target_normalized
+                                        ),
                                     });
                                 }
                             }

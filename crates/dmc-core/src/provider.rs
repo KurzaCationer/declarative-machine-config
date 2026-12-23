@@ -58,7 +58,10 @@ impl PlannedActionKind {
     }
 
     pub fn is_mutating(self) -> bool {
-        matches!(self, Self::Create | Self::Update | Self::Reinstall | Self::Prune)
+        matches!(
+            self,
+            Self::Create | Self::Update | Self::Reinstall | Self::Prune
+        )
     }
 
     pub fn is_pending_drift(self) -> bool {

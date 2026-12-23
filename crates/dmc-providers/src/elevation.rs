@@ -263,8 +263,9 @@ mod unix {
     impl ElevationSession for UnixElevationSession {
         fn execute(&mut self, request: &WorkerRequest) -> Result<WorkerResponse> {
             write_ndjson_line(&mut self.writer, request)?;
-            read_ndjson_line(&mut self.reader)?
-                .ok_or_else(|| CoreError::Elevation("elevated worker closed connection".to_string()))
+            read_ndjson_line(&mut self.reader)?.ok_or_else(|| {
+                CoreError::Elevation("elevated worker closed connection".to_string())
+            })
         }
 
         fn shutdown(&mut self) -> Result<()> {
@@ -326,11 +327,10 @@ mod unix {
             let _ = child.kill();
             CoreError::Elevation(format!("elevated worker failed to connect: {e}"))
         })?;
-        let reader = BufReader::new(
-            stream
-                .try_clone()
-                .map_err(|e| CoreError::Elevation(format!("failed to clone worker socket: {e}")))?,
-        );
+        let reader =
+            BufReader::new(stream.try_clone().map_err(|e| {
+                CoreError::Elevation(format!("failed to clone worker socket: {e}"))
+            })?);
         let mut sess = UnixElevationSession {
             _tempdir: tempdir,
             child,
@@ -355,9 +355,7 @@ mod windows {
     use std::os::windows::io::FromRawHandle;
     use std::ptr;
 
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
-    };
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
@@ -368,7 +366,9 @@ mod windows {
         PIPE_TYPE_BYTE, PIPE_WAIT,
     };
     use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
-    use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     use super::*;
@@ -468,7 +468,9 @@ mod windows {
         std::fs::write(&token_path, &token).map_err(|e| CoreError::io(&token_path, e))?;
 
         // Restrict pipe DACL to Owner, Builtin Administrators, and SYSTEM; reject remote clients.
-        let sddl = to_wide(std::ffi::OsStr::new("D:P(A;;GA;;;OW)(A;;GA;;;BA)(A;;GA;;;SY)"));
+        let sddl = to_wide(std::ffi::OsStr::new(
+            "D:P(A;;GA;;;OW)(A;;GA;;;BA)(A;;GA;;;SY)",
+        ));
         let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
         let sd_ok = unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(

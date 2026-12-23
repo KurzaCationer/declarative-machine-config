@@ -6,9 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
 use crate::model::{DesiredResource, ExecutionPhase, Provenance, ResourceId};
-use crate::provider::{
-    ApplyOutcome, PlannedAction, PlannedActionKind, Provider, ProviderContext,
-};
+use crate::provider::{ApplyOutcome, PlannedAction, PlannedActionKind, Provider, ProviderContext};
 use crate::resolver::ResolvedMachine;
 use crate::state::{LedgerEntry, StateLedger};
 use crate::worker::{WorkerRequest, WorkerResponse};
@@ -203,8 +201,12 @@ pub fn build_plan(
                     .cmp(&rb.sub_order())
                     .then_with(|| ra.resource_id().cmp(&rb.resource_id())),
                 (
-                    PlanItem::Prune { ledger_entry: ea, .. },
-                    PlanItem::Prune { ledger_entry: eb, .. },
+                    PlanItem::Prune {
+                        ledger_entry: ea, ..
+                    },
+                    PlanItem::Prune {
+                        ledger_entry: eb, ..
+                    },
                 ) => prune_priority(&ea.provider)
                     .cmp(&prune_priority(&eb.provider))
                     .then_with(|| ea.resource_id().cmp(&eb.resource_id())),
@@ -271,7 +273,8 @@ where
             continue;
         }
 
-        let outcome_result = if action.elevated && !options.is_elevated && action.kind.is_mutating() {
+        let outcome_result = if action.elevated && !options.is_elevated && action.kind.is_mutating()
+        {
             if elevation.is_none() {
                 match open_elevation() {
                     Ok(sess) => elevation = Some(sess),

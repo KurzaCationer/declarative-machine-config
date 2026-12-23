@@ -8,7 +8,9 @@ use crate::error::{CoreError, Result};
 use crate::manifest::DotfileMode;
 
 /// Deterministic execution phase order for every `Sync`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionPhase {
     /// Phase 1: System & user packages (`pacman` -> AUR, `winget` / `choco` / `scoop`).
@@ -52,7 +54,9 @@ pub enum Provenance {
 }
 
 /// Tier-1 package providers implemented in Milestone 1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum PackageProviderKind {
     Pacman,
@@ -93,7 +97,9 @@ impl fmt::Display for PackageProviderKind {
 }
 
 /// Canonical identifier for a Resource: `<provider>:<id>`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(transparent)]
 pub struct ResourceId(String);
 
@@ -243,8 +249,14 @@ impl MachineFacts {
         map.insert("os".into(), toml::Value::String(self.os.clone()));
         map.insert("distro".into(), toml::Value::String(self.distro.clone()));
         map.insert("arch".into(), toml::Value::String(self.arch.clone()));
-        map.insert("hostname".into(), toml::Value::String(self.hostname.clone()));
-        map.insert("username".into(), toml::Value::String(self.username.clone()));
+        map.insert(
+            "hostname".into(),
+            toml::Value::String(self.hostname.clone()),
+        );
+        map.insert(
+            "username".into(),
+            toml::Value::String(self.username.clone()),
+        );
         map.insert(
             "machine_id".into(),
             toml::Value::String(self.machine_id.clone()),
@@ -486,14 +498,8 @@ impl DesiredResource {
             return true;
         }
         match self {
-            Self::ScoopBucket(b) => b
-                .origins
-                .iter()
-                .any(|o| o.profile_name() == Some(filter)),
-            Self::Package(p) => p
-                .origins
-                .iter()
-                .any(|o| o.profile_name() == Some(filter)),
+            Self::ScoopBucket(b) => b.origins.iter().any(|o| o.profile_name() == Some(filter)),
+            Self::Package(p) => p.origins.iter().any(|o| o.profile_name() == Some(filter)),
             Self::Dotfile(d) => d.origin.profile_name() == Some(filter),
         }
     }
@@ -513,14 +519,8 @@ mod tests {
             normalize_target_path(r"%USERPROFILE%\.config\wezterm\wezterm.lua").unwrap(),
             ".config/wezterm/wezterm.lua"
         );
-        assert_eq!(
-            normalize_target_path(".//foo/./bar").unwrap(),
-            "foo/bar"
-        );
-        assert_eq!(
-            normalize_target_path("/etc/hosts").unwrap(),
-            "/etc/hosts"
-        );
+        assert_eq!(normalize_target_path(".//foo/./bar").unwrap(), "foo/bar");
+        assert_eq!(normalize_target_path("/etc/hosts").unwrap(), "/etc/hosts");
         assert!(normalize_target_path("../escape").is_err());
         assert!(normalize_target_path("").is_err());
     }

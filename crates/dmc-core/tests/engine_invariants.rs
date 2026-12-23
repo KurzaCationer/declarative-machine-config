@@ -222,16 +222,8 @@ fn write_file(root: &std::path::Path, rel: &str, content: &str) {
 #[test]
 fn detects_profile_cycles_and_missing_includes() {
     let tmp = TempDir::new().unwrap();
-    write_file(
-        tmp.path(),
-        "profiles/a/profile.toml",
-        "include = [\"b\"]\n",
-    );
-    write_file(
-        tmp.path(),
-        "profiles/b/profile.toml",
-        "include = [\"a\"]\n",
-    );
+    write_file(tmp.path(), "profiles/a/profile.toml", "include = [\"b\"]\n");
+    write_file(tmp.path(), "profiles/b/profile.toml", "include = [\"a\"]\n");
     write_file(
         tmp.path(),
         "machines/m1.toml",
@@ -240,7 +232,12 @@ fn detects_profile_cycles_and_missing_includes() {
 
     let report = validate_repo(tmp.path(), &ValidationOptions::default());
     assert!(!report.is_ok());
-    assert!(report.issues.iter().any(|i| i.message.contains("a -> b -> a")));
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|i| i.message.contains("a -> b -> a"))
+    );
 }
 
 #[test]
@@ -403,7 +400,13 @@ fn provenance_orphan_pruning_reinstall_and_crash_recovery() {
     let resolved = resolve_machine_from_repo(
         tmp.path(),
         "m1",
-        Some(MachineFacts::for_validation("m1", Some("linux"), Some("arch"), Some("x86_64"), vec![])),
+        Some(MachineFacts::for_validation(
+            "m1",
+            Some("linux"),
+            Some("arch"),
+            Some("x86_64"),
+            vec![],
+        )),
         &BTreeMap::new(),
     )
     .unwrap();
@@ -456,11 +459,17 @@ fn provenance_orphan_pruning_reinstall_and_crash_recovery() {
 
     let reloaded = StateLedger::load(&state_path).unwrap();
     assert_eq!(
-        reloaded.get(&ResourceId::new("pacman", "git")).unwrap().provenance,
+        reloaded
+            .get(&ResourceId::new("pacman", "git"))
+            .unwrap()
+            .provenance,
         Provenance::PreExisting
     );
     assert_eq!(
-        reloaded.get(&ResourceId::new("pacman", "ripgrep")).unwrap().provenance,
+        reloaded
+            .get(&ResourceId::new("pacman", "ripgrep"))
+            .unwrap()
+            .provenance,
         Provenance::Installed
     );
 
@@ -485,7 +494,13 @@ fn provenance_orphan_pruning_reinstall_and_crash_recovery() {
     let resolved2 = resolve_machine_from_repo(
         tmp.path(),
         "m1",
-        Some(MachineFacts::for_validation("m1", Some("linux"), Some("arch"), Some("x86_64"), vec![])),
+        Some(MachineFacts::for_validation(
+            "m1",
+            Some("linux"),
+            Some("arch"),
+            Some("x86_64"),
+            vec![],
+        )),
         &BTreeMap::new(),
     )
     .unwrap();
@@ -514,12 +529,19 @@ fn provenance_orphan_pruning_reinstall_and_crash_recovery() {
     let resolved_crash = resolve_machine_from_repo(
         tmp.path(),
         "m2",
-        Some(MachineFacts::for_validation("m2", Some("windows"), Some("windows11"), Some("x86_64"), vec![])),
+        Some(MachineFacts::for_validation(
+            "m2",
+            Some("windows"),
+            Some("windows11"),
+            Some("x86_64"),
+            vec![],
+        )),
         &BTreeMap::new(),
     )
     .unwrap();
     let mut crash_ledger = StateLedger::default();
-    let crash_plan = build_plan(&ctx, &resolved_crash, &crash_ledger, &scoop_providers, None).unwrap();
+    let crash_plan =
+        build_plan(&ctx, &resolved_crash, &crash_ledger, &scoop_providers, None).unwrap();
     let crash_report = execute_plan(
         &ctx,
         &crash_plan,

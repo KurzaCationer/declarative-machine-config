@@ -29,13 +29,19 @@ pub fn default_provider_registry(
 
     let mut map: BTreeMap<String, Box<dyn Provider>> = BTreeMap::new();
     map.insert("pacman".into(), Box::new(PacmanProvider));
-    map.insert("aur".into(), Box::new(AurProvider::new(Arc::clone(&prompter))));
+    map.insert(
+        "aur".into(),
+        Box::new(AurProvider::new(Arc::clone(&prompter))),
+    );
     map.insert("winget".into(), Box::new(WingetProvider));
     map.insert(
         "scoop-bucket".into(),
         Box::new(ScoopBucketProvider::new(Arc::clone(&prompter))),
     );
-    map.insert("scoop".into(), Box::new(ScoopProvider::new(Arc::clone(&prompter))));
+    map.insert(
+        "scoop".into(),
+        Box::new(ScoopProvider::new(Arc::clone(&prompter))),
+    );
     map.insert("choco".into(), Box::new(ChocoProvider::new(prompter)));
     map.insert("dotfile".into(), Box::new(DotfileProvider::new(conflict)));
     map

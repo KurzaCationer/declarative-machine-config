@@ -52,7 +52,11 @@ pub struct SyncStatus {
 
 impl SyncStatus {
     pub fn format_human(&self) -> String {
-        let mut lines = vec![format!("status: {} ({})", self.state.as_str(), self.summary)];
+        let mut lines = vec![format!(
+            "status: {} ({})",
+            self.state.as_str(),
+            self.summary
+        )];
         if let Some(m) = &self.machine_id {
             lines.push(format!("machine: {m}"));
         }
