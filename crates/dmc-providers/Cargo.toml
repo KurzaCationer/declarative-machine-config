@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+age.workspace = true
 chrono.workspace = true
 diffy.workspace = true
 dmc-core = { path = "../dmc-core" }

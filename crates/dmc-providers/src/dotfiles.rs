@@ -188,17 +188,38 @@ fn prepare_desired(
         std::fs::read(&dotfile.source_path).map_err(|e| CoreError::io(&dotfile.source_path, e))?;
     let source_hash = hash_source_and_vars(&source_bytes, ctx.vars);
 
+    // Never decrypt `.age` files or call `pass-cli` in read-only drift checks.
+    if dotfile.encrypted && ctx.read_only {
+        return Ok(RenderedDesired {
+            content_hash: source_hash.clone(),
+            bytes: Vec::new(),
+            source_hash,
+            contains_secrets: true,
+            used_placeholder: true,
+        });
+    }
+
+    let plain_bytes = if dotfile.encrypted {
+        ctx.secrets.decrypt_age(
+            &dotfile.source_rel,
+            &source_bytes,
+            dotfile.age_identity.as_deref(),
+        )?
+    } else {
+        source_bytes
+    };
+
     if !dotfile.is_template {
         return Ok(RenderedDesired {
-            content_hash: hash_bytes(&source_bytes),
-            bytes: source_bytes,
+            content_hash: hash_bytes(&plain_bytes),
+            bytes: plain_bytes,
             source_hash,
-            contains_secrets: false,
+            contains_secrets: dotfile.encrypted,
             used_placeholder: false,
         });
     }
 
-    let tmpl_text = std::str::from_utf8(&source_bytes).map_err(|e| CoreError::Template {
+    let tmpl_text = std::str::from_utf8(&plain_bytes).map_err(|e| CoreError::Template {
         source_path: dotfile.source_path.clone(),
         message: format!("template is not valid UTF-8: {e}"),
     })?;
@@ -221,7 +242,7 @@ fn prepare_desired(
         content_hash: hash_bytes(&bytes),
         bytes,
         source_hash,
-        contains_secrets: !uris.is_empty(),
+        contains_secrets: dotfile.encrypted || !uris.is_empty(),
         used_placeholder,
     })
 }
@@ -234,14 +255,31 @@ pub fn unified_diff(label_old: &str, old: &str, label_new: &str, new: &str) -> S
         .to_string()
 }
 
-fn save_backup(state_dir: &Path, target_normalized: &str, target_path: &Path) -> Result<PathBuf> {
+pub(crate) fn save_backup_with_mode(
+    state_dir: &Path,
+    target_normalized: &str,
+    target_path: &Path,
+    restrict_mode: bool,
+) -> Result<PathBuf> {
     let backups_dir = state_dir.join("backups");
     std::fs::create_dir_all(&backups_dir).map_err(|e| CoreError::io(&backups_dir, e))?;
     let safe_name = target_normalized.replace(['/', '\\', ':', ' '], "_");
     let ts = Utc::now().format("%Y%m%dT%H%M%SZ");
     let backup_path = backups_dir.join(format!("{ts}-{safe_name}.bak"));
     std::fs::copy(target_path, &backup_path).map_err(|e| CoreError::io(&backup_path, e))?;
+    #[cfg(unix)]
+    if restrict_mode {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&backup_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| CoreError::io(&backup_path, e))?;
+    }
+    #[cfg(not(unix))]
+    let _ = restrict_mode;
     Ok(backup_path)
+}
+
+fn save_backup(state_dir: &Path, target_normalized: &str, target_path: &Path) -> Result<PathBuf> {
+    save_backup_with_mode(state_dir, target_normalized, target_path, false)
 }
 
 fn save_base_snapshot(state_dir: &Path, content_hash: &str, bytes: &[u8]) -> Result<()> {
@@ -256,7 +294,11 @@ fn save_base_snapshot(state_dir: &Path, content_hash: &str, bytes: &[u8]) -> Res
     Ok(())
 }
 
-fn write_atomic_file(target_path: &Path, bytes: &[u8], executable: Option<bool>) -> Result<()> {
+pub(crate) fn write_atomic_file_with_mode(
+    target_path: &Path,
+    bytes: &[u8],
+    unix_mode: Option<u32>,
+) -> Result<()> {
     if let Some(parent) = target_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| CoreError::io(parent, e))?;
     }
@@ -270,18 +312,22 @@ fn write_atomic_file(target_path: &Path, bytes: &[u8], executable: Option<bool>)
         .map_err(|e| CoreError::io(tmp.path(), e))?;
 
     #[cfg(unix)]
-    if let Some(exec) = executable {
+    if let Some(mode) = unix_mode {
         use std::os::unix::fs::PermissionsExt;
-        let mode = if exec { 0o755 } else { 0o644 };
         let perms = std::fs::Permissions::from_mode(mode);
         std::fs::set_permissions(tmp.path(), perms).map_err(|e| CoreError::io(tmp.path(), e))?;
     }
     #[cfg(not(unix))]
-    let _ = executable;
+    let _ = unix_mode;
 
     tmp.persist(target_path)
         .map_err(|e| CoreError::io(target_path, e.error))?;
     Ok(())
+}
+
+fn write_atomic_file(target_path: &Path, bytes: &[u8], executable: Option<bool>) -> Result<()> {
+    let mode = executable.map(|exec| if exec { 0o755 } else { 0o644 });
+    write_atomic_file_with_mode(target_path, bytes, mode)
 }
 
 fn create_symlink_file(source_path: &Path, target_path: &Path) -> Result<()> {
@@ -351,6 +397,16 @@ fn make_dotfile_entry(
 ///
 /// Templated `.tmpl` sources cannot be overwritten blindly from rendered output.
 pub fn capture_dotfile(home_dir: &Path, dotfile: &DesiredDotfile) -> Result<PathBuf> {
+    if dotfile.encrypted {
+        return Err(CoreError::Provider {
+            provider: "dotfile".to_string(),
+            resource_id: format!("dotfile:{}", dotfile.target_normalized),
+            message: format!(
+                "cannot blindly capture decrypted output into encrypted file '{}'; re-encrypt the source instead",
+                dotfile.source_rel
+            ),
+        });
+    }
     if dotfile.is_template {
         return Err(CoreError::Provider {
             provider: "dotfile".to_string(),
@@ -454,11 +510,11 @@ impl Provider for DotfileProvider {
         let live_bytes = std::fs::read(&target_path).map_err(|e| CoreError::io(&target_path, e))?;
         let live_hash = hash_bytes(&live_bytes);
 
-        // In read-only drift checks on secret-bearing templates, avoid comparing placeholder output.
+        // In read-only drift checks on secret-bearing or encrypted files, avoid comparing placeholder output.
         if ctx.read_only
             && desired.used_placeholder
+            && (df.encrypted || ledger_entry.is_some_and(|e| e.contains_secrets))
             && let Some(entry) = ledger_entry
-            && entry.contains_secrets
         {
             if entry.source_hash.as_deref() == Some(desired.source_hash.as_str()) {
                 return Ok(InspectState::PresentMatching {
@@ -468,8 +524,8 @@ impl Provider for DotfileProvider {
             }
             return Ok(InspectState::PresentDrifted {
                 content_hash: Some(live_hash),
-                diff: Some("secret template source or variables changed".to_string()),
-                reason: "secret template changed (run `dmc sync` to render)".to_string(),
+                diff: Some("secret file source or variables changed".to_string()),
+                reason: "secret file changed (run `dmc sync` to apply)".to_string(),
                 metadata: BTreeMap::new(),
             });
         }
@@ -767,15 +823,26 @@ impl Provider for DotfileProvider {
                 }
                 ConflictChoice::Overwrite => {
                     backup_path = Some(
-                        save_backup(ctx.state_dir, &df.target_normalized, &target_path)?
-                            .display()
-                            .to_string(),
+                        save_backup_with_mode(
+                            ctx.state_dir,
+                            &df.target_normalized,
+                            &target_path,
+                            desired.contains_secrets,
+                        )?
+                        .display()
+                        .to_string(),
                     );
                 }
             }
         }
 
-        write_atomic_file(&target_path, &desired.bytes, df.executable)?;
+        let unix_mode = match df.executable {
+            Some(true) => Some(0o755),
+            Some(false) => Some(0o644),
+            None if df.encrypted => Some(0o600),
+            None => None,
+        };
+        write_atomic_file_with_mode(&target_path, &desired.bytes, unix_mode)?;
         let base_snapshot_hash = if !desired.contains_secrets {
             save_base_snapshot(ctx.state_dir, &desired.content_hash, &desired.bytes)?;
             Some(desired.content_hash.clone())
