@@ -127,7 +127,7 @@ impl RustupEntry {
     }
 }
 
-/// Tier-1 system package declarations (Milestone 1).
+/// System package declarations (Tier-1: Milestone 1; Tier-2 best-effort: Milestone 3).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PackagesConfig {
@@ -145,6 +145,14 @@ pub struct PackagesConfig {
     pub scoop: Vec<PackageEntry>,
     #[serde(default)]
     pub choco: Vec<PackageEntry>,
+    #[serde(default)]
+    pub apt: Vec<PackageEntry>,
+    #[serde(default)]
+    pub dnf: Vec<PackageEntry>,
+    #[serde(default)]
+    pub flatpak: Vec<PackageEntry>,
+    #[serde(default)]
+    pub brew: Vec<PackageEntry>,
 }
 
 /// Dev-ecosystem toolchain & editor extension declarations (Milestone 2, Phase 2).

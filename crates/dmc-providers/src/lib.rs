@@ -20,8 +20,9 @@ pub use os::{
     EnvVarProvider, EtcFileProvider, PathEntryProvider, SystemdProvider, WindowsRegistryProvider,
 };
 pub use packages::{
-    AurProvider, BootstrapPrompter, ChocoProvider, DefaultBootstrapPrompter, PacmanProvider,
-    ScoopBucketProvider, ScoopProvider, WingetProvider, default_provider_registry,
+    AptProvider, AurProvider, BootstrapPrompter, BrewProvider, ChocoProvider,
+    DefaultBootstrapPrompter, DnfProvider, FlatpakProvider, PacmanProvider, ScoopBucketProvider,
+    ScoopProvider, WingetProvider, default_provider_registry,
 };
 pub use secrets::{AgeDecryptor, CompositeSecretResolver, ProtonPassResolver};
 pub use tasks::TaskProvider;
