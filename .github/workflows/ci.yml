@@ -12,7 +12,7 @@ jobs:
     container: archlinux:latest
     steps:
       - name: Install toolchain and git
-        run: pacman -Syu --noconfirm rust cargo clippy rustfmt git sudo base-devel
+        run: pacman -Syu --noconfirm rust git sudo base-devel
 
       - uses: actions/checkout@v4
 
