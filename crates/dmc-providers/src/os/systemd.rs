@@ -6,7 +6,7 @@ use dmc_core::provider::{
     ApplyOutcome, InspectState, PlannedAction, PlannedActionKind, Provider, ProviderContext,
     ProviderHealth,
 };
-use dmc_core::state::LedgerEntry;
+use dmc_core::state::LocalStateEntry;
 use dmc_core::{CoreError, OsScope, Result};
 
 fn systemctl_args<'a>(scope: OsScope, verb: &'a str, unit: &'a str) -> Vec<&'a str> {
@@ -61,7 +61,7 @@ fn set_active(runner: &dyn CommandRunner, scope: OsScope, unit: &str, active: bo
     Ok(())
 }
 
-fn entry_scope(entry: &LedgerEntry) -> OsScope {
+fn entry_scope(entry: &LocalStateEntry) -> OsScope {
     match entry
         .metadata
         .get("scope")
@@ -93,11 +93,11 @@ impl Provider for SystemdProvider {
         }
     }
 
-    fn prune_requires_elevation(&self, entry: &LedgerEntry) -> bool {
+    fn prune_requires_elevation(&self, entry: &LocalStateEntry) -> bool {
         entry_scope(entry).is_privileged()
     }
 
-    fn can_prune_pre_existing(&self, entry: &LedgerEntry) -> bool {
+    fn can_prune_pre_existing(&self, entry: &LocalStateEntry) -> bool {
         entry
             .metadata
             .get("prior_modified")
@@ -109,7 +109,7 @@ impl Provider for SystemdProvider {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<InspectState> {
         let DesiredResource::Systemd(svc) = resource else {
             return Err(CoreError::Provider {
@@ -137,7 +137,7 @@ impl Provider for SystemdProvider {
         }
 
         if diffs.is_empty() {
-            if ledger_entry.is_some() {
+            if local_state_entry.is_some() {
                 Ok(InspectState::PresentMatching {
                     content_hash: None,
                     metadata: BTreeMap::new(),
@@ -162,14 +162,14 @@ impl Provider for SystemdProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> Result<PlannedAction> {
         let elevated = match resource {
             DesiredResource::Systemd(s) => s.scope.is_privileged(),
             _ => false,
         };
-        let (kind, reason, diff) = match (observed, ledger_entry) {
+        let (kind, reason, diff) = match (observed, local_state_entry) {
             (InspectState::Absent, _) => (
                 PlannedActionKind::Skip,
                 "systemctl not available on this machine".to_string(),
@@ -207,7 +207,7 @@ impl Provider for SystemdProvider {
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         _action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
         let DesiredResource::Systemd(svc) = resource else {
             return Err(CoreError::Provider {
@@ -244,7 +244,7 @@ impl Provider for SystemdProvider {
         }
 
         // Preserve original pre-dmc enablement/active state across repeated updates.
-        let (provenance, prior, prior_modified) = if let Some(prev) = ledger_entry
+        let (provenance, prior, prior_modified) = if let Some(prev) = local_state_entry
             && let Some(saved) = prev.metadata.get("prior").cloned()
         {
             let pm = prev
@@ -265,7 +265,7 @@ impl Provider for SystemdProvider {
             )
         };
 
-        let mut entry = LedgerEntry::new("systemd", svc.canonical_item_id(), provenance);
+        let mut entry = LocalStateEntry::new("systemd", svc.canonical_item_id(), provenance);
         entry.metadata.insert(
             "scope".into(),
             serde_json::Value::String(svc.scope.as_str().to_string()),
@@ -286,7 +286,7 @@ impl Provider for SystemdProvider {
         })
     }
 
-    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LedgerEntry) -> Result<ApplyOutcome> {
+    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LocalStateEntry) -> Result<ApplyOutcome> {
         let scope = entry_scope(entry);
         let unit = entry
             .metadata

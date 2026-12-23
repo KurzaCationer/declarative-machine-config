@@ -6,7 +6,7 @@ use dmc_core::provider::{
     ApplyOutcome, InspectState, PlannedAction, PlannedActionKind, Provider, ProviderContext,
     ProviderHealth,
 };
-use dmc_core::state::LedgerEntry;
+use dmc_core::state::LocalStateEntry;
 use dmc_core::{CoreError, RegistryValueType, Result};
 
 /// Observed raw Windows Registry value parsed from `reg.exe query`.
@@ -186,7 +186,7 @@ pub(crate) fn delete_reg_value(
     Ok(())
 }
 
-fn entry_is_hklm(entry: &LedgerEntry) -> bool {
+fn entry_is_hklm(entry: &LocalStateEntry) -> bool {
     entry
         .metadata
         .get("hive")
@@ -215,11 +215,11 @@ impl Provider for WindowsRegistryProvider {
         }
     }
 
-    fn prune_requires_elevation(&self, entry: &LedgerEntry) -> bool {
+    fn prune_requires_elevation(&self, entry: &LocalStateEntry) -> bool {
         entry_is_hklm(entry)
     }
 
-    fn can_prune_pre_existing(&self, entry: &LedgerEntry) -> bool {
+    fn can_prune_pre_existing(&self, entry: &LocalStateEntry) -> bool {
         entry
             .metadata
             .get("prior_modified")
@@ -231,7 +231,7 @@ impl Provider for WindowsRegistryProvider {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<InspectState> {
         let DesiredResource::RegistryValue(reg) = resource else {
             return Err(CoreError::Provider {
@@ -246,7 +246,7 @@ impl Provider for WindowsRegistryProvider {
         match query_reg_value(ctx.runner, &reg.key_normalized, &reg.name)? {
             None => Ok(InspectState::Absent),
             Some(live) if values_match(reg, &live) => {
-                if ledger_entry.is_some() {
+                if local_state_entry.is_some() {
                     Ok(InspectState::PresentMatching {
                         content_hash: None,
                         metadata: BTreeMap::new(),
@@ -277,14 +277,14 @@ impl Provider for WindowsRegistryProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> Result<PlannedAction> {
         let elevated = match resource {
             DesiredResource::RegistryValue(r) => r.hive == "HKLM",
             _ => false,
         };
-        let (kind, reason, diff) = match (observed, ledger_entry) {
+        let (kind, reason, diff) = match (observed, local_state_entry) {
             (InspectState::Absent, Some(e)) if e.provenance == Provenance::Installed => (
                 PlannedActionKind::Reinstall,
                 "managed registry value missing; recreating".to_string(),
@@ -322,7 +322,7 @@ impl Provider for WindowsRegistryProvider {
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         _action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
         let DesiredResource::RegistryValue(reg) = resource else {
             return Err(CoreError::Provider {
@@ -344,7 +344,7 @@ impl Provider for WindowsRegistryProvider {
         )?;
 
         // Preserve original pre-dmc state across repeated updates so prune restores cleanly.
-        let (provenance, prior, prior_modified) = if let Some(prev) = ledger_entry
+        let (provenance, prior, prior_modified) = if let Some(prev) = local_state_entry
             && let Some(saved_prior) = prev.metadata.get("prior").cloned()
         {
             let pm = prev
@@ -371,7 +371,7 @@ impl Provider for WindowsRegistryProvider {
             )
         };
 
-        let mut entry = LedgerEntry::new("os-registry", reg.canonical_item_id(), provenance);
+        let mut entry = LocalStateEntry::new("os-registry", reg.canonical_item_id(), provenance);
         entry
             .metadata
             .insert("hive".into(), serde_json::Value::String(reg.hive.clone()));
@@ -395,7 +395,7 @@ impl Provider for WindowsRegistryProvider {
         })
     }
 
-    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LedgerEntry) -> Result<ApplyOutcome> {
+    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LocalStateEntry) -> Result<ApplyOutcome> {
         let elevated = entry_is_hklm(entry);
         let key = entry
             .metadata
@@ -404,7 +404,7 @@ impl Provider for WindowsRegistryProvider {
             .ok_or_else(|| CoreError::Provider {
                 provider: "os-registry".into(),
                 resource_id: entry.resource_id().to_string(),
-                message: "missing registry key metadata in state ledger".into(),
+                message: "missing registry key metadata in local state".into(),
             })?;
         let name = entry
             .metadata

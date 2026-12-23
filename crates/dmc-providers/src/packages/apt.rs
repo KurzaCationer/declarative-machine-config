@@ -6,7 +6,7 @@ use dmc_core::provider::{
     ApplyOutcome, InspectState, PlannedAction, PlannedActionKind, Provider, ProviderContext,
     ProviderHealth,
 };
-use dmc_core::state::LedgerEntry;
+use dmc_core::state::LocalStateEntry;
 use dmc_core::{CoreError, Result};
 
 /// Tier-2 best-effort Debian/Ubuntu `apt` Provider.
@@ -43,7 +43,7 @@ impl Provider for AptProvider {
         action.is_mutating()
     }
 
-    fn prune_requires_elevation(&self, _entry: &LedgerEntry) -> bool {
+    fn prune_requires_elevation(&self, _entry: &LocalStateEntry) -> bool {
         true
     }
 
@@ -51,7 +51,7 @@ impl Provider for AptProvider {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<InspectState> {
         let pkg = resource.resource_id().item_id().to_string();
         let out = ctx.runner.run(&CommandSpec::new(
@@ -59,7 +59,7 @@ impl Provider for AptProvider {
             ["-W", "-f=${Status}", &pkg],
         ))?;
         if out.success() && Self::is_installed_status(&out.stdout) {
-            if ledger_entry.is_some() {
+            if local_state_entry.is_some() {
                 Ok(InspectState::PresentMatching {
                     content_hash: None,
                     metadata: BTreeMap::new(),
@@ -79,10 +79,10 @@ impl Provider for AptProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> Result<PlannedAction> {
-        let (kind, reason) = match (observed, ledger_entry) {
+        let (kind, reason) = match (observed, local_state_entry) {
             (InspectState::Absent, Some(e)) if e.provenance == Provenance::Installed => (
                 PlannedActionKind::Reinstall,
                 "managed apt package was removed; reinstalling",
@@ -112,7 +112,7 @@ impl Provider for AptProvider {
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         _action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
         let pkg = resource.resource_id().item_id().to_string();
         let mut args = vec!["install"];
@@ -127,11 +127,11 @@ impl Provider for AptProvider {
                 .interactive(!ctx.yes && ctx.interactive),
         )?;
         if install.success() {
-            let provenance = ledger_entry
+            let provenance = local_state_entry
                 .map(|e| e.provenance)
                 .unwrap_or(Provenance::Installed);
             return Ok(ApplyOutcome::Changed {
-                entry: Some(LedgerEntry::new("apt", &pkg, provenance)),
+                entry: Some(LocalStateEntry::new("apt", &pkg, provenance)),
                 message: format!("installed apt:{pkg}"),
                 backup_path: None,
             });
@@ -159,11 +159,11 @@ impl Provider for AptProvider {
                     .interactive(!ctx.yes && ctx.interactive),
             )?;
             if retry.success() {
-                let provenance = ledger_entry
+                let provenance = local_state_entry
                     .map(|e| e.provenance)
                     .unwrap_or(Provenance::Installed);
                 return Ok(ApplyOutcome::Changed {
-                    entry: Some(LedgerEntry::new("apt", &pkg, provenance)),
+                    entry: Some(LocalStateEntry::new("apt", &pkg, provenance)),
                     message: format!("installed apt:{pkg} after apt-get update"),
                     backup_path: None,
                 });
@@ -182,7 +182,7 @@ impl Provider for AptProvider {
         })
     }
 
-    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LedgerEntry) -> Result<ApplyOutcome> {
+    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LocalStateEntry) -> Result<ApplyOutcome> {
         let mut args = vec!["remove"];
         if ctx.yes {
             args.push("-y");

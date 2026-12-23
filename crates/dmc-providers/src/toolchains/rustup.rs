@@ -4,7 +4,7 @@ use dmc_core::provider::{
     ApplyOutcome, InspectState, PlannedAction, PlannedActionKind, Provider, ProviderContext,
     ProviderHealth,
 };
-use dmc_core::state::LedgerEntry;
+use dmc_core::state::LocalStateEntry;
 use dmc_core::{CoreError, Result};
 
 use super::{plan_toolchain_action, present_state};
@@ -16,7 +16,7 @@ fn rustup_item_parts(resource: &DesiredResource) -> (String, Option<String>) {
     }
 }
 
-fn rustup_entry_parts(entry: &LedgerEntry) -> (String, Option<String>) {
+fn rustup_entry_parts(entry: &LocalStateEntry) -> (String, Option<String>) {
     let name = entry
         .metadata
         .get("name")
@@ -73,7 +73,7 @@ impl Provider for RustupToolchainProvider {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<InspectState> {
         if ctx.runner.which("rustup").is_none() {
             return Ok(InspectState::Absent);
@@ -83,7 +83,7 @@ impl Provider for RustupToolchainProvider {
             .runner
             .run(&CommandSpec::new("rustup", ["toolchain", "list"]))?;
         if out.success() && rustup_list_matches(&out.stdout, &name) {
-            Ok(present_state(ledger_entry))
+            Ok(present_state(local_state_entry))
         } else {
             Ok(InspectState::Absent)
         }
@@ -93,13 +93,13 @@ impl Provider for RustupToolchainProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> Result<PlannedAction> {
         Ok(plan_toolchain_action(
             "rustup-toolchain",
             resource,
-            ledger_entry,
+            local_state_entry,
             observed,
             "install",
         ))
@@ -110,7 +110,7 @@ impl Provider for RustupToolchainProvider {
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         _action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
         let name = resource.resource_id().item_id().to_string();
         let out = ctx
@@ -123,17 +123,17 @@ impl Provider for RustupToolchainProvider {
                 message: format!("rustup toolchain install failed: {}", out.stderr.trim()),
             });
         }
-        let provenance = ledger_entry
+        let provenance = local_state_entry
             .map(|e| e.provenance)
             .unwrap_or(Provenance::Installed);
         Ok(ApplyOutcome::Changed {
-            entry: Some(LedgerEntry::new("rustup-toolchain", &name, provenance)),
+            entry: Some(LocalStateEntry::new("rustup-toolchain", &name, provenance)),
             message: format!("installed rustup-toolchain:{name}"),
             backup_path: None,
         })
     }
 
-    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LedgerEntry) -> Result<ApplyOutcome> {
+    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LocalStateEntry) -> Result<ApplyOutcome> {
         let out = ctx.runner.run(&CommandSpec::new(
             "rustup",
             ["toolchain", "uninstall", &entry.id],
@@ -191,7 +191,7 @@ impl Provider for RustupComponentProvider {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<InspectState> {
         if ctx.runner.which("rustup").is_none() {
             return Ok(InspectState::Absent);
@@ -204,7 +204,7 @@ impl Provider for RustupComponentProvider {
         }
         let out = ctx.runner.run(&CommandSpec::new("rustup", args))?;
         if out.success() && rustup_list_matches(&out.stdout, &name) {
-            Ok(present_state(ledger_entry))
+            Ok(present_state(local_state_entry))
         } else {
             Ok(InspectState::Absent)
         }
@@ -214,13 +214,13 @@ impl Provider for RustupComponentProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> Result<PlannedAction> {
         Ok(plan_toolchain_action(
             "rustup-component",
             resource,
-            ledger_entry,
+            local_state_entry,
             observed,
             "add",
         ))
@@ -231,7 +231,7 @@ impl Provider for RustupComponentProvider {
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         _action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
         let (name, tc) = rustup_item_parts(resource);
         let mut args = vec!["component", "add", name.as_str()];
@@ -247,10 +247,10 @@ impl Provider for RustupComponentProvider {
                 message: format!("rustup component add failed: {}", out.stderr.trim()),
             });
         }
-        let provenance = ledger_entry
+        let provenance = local_state_entry
             .map(|e| e.provenance)
             .unwrap_or(Provenance::Installed);
-        let mut entry = LedgerEntry::new(
+        let mut entry = LocalStateEntry::new(
             "rustup-component",
             resource.resource_id().item_id(),
             provenance,
@@ -270,7 +270,7 @@ impl Provider for RustupComponentProvider {
         })
     }
 
-    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LedgerEntry) -> Result<ApplyOutcome> {
+    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LocalStateEntry) -> Result<ApplyOutcome> {
         let (name, tc) = rustup_entry_parts(entry);
         let mut args = vec!["component", "remove", name.as_str()];
         if let Some(t) = tc.as_deref() {
@@ -316,7 +316,7 @@ impl Provider for RustupTargetProvider {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<InspectState> {
         if ctx.runner.which("rustup").is_none() {
             return Ok(InspectState::Absent);
@@ -330,7 +330,7 @@ impl Provider for RustupTargetProvider {
         let out = ctx.runner.run(&CommandSpec::new("rustup", args))?;
         let found = out.stdout.lines().any(|line| line.trim() == name);
         if out.success() && found {
-            Ok(present_state(ledger_entry))
+            Ok(present_state(local_state_entry))
         } else {
             Ok(InspectState::Absent)
         }
@@ -340,13 +340,13 @@ impl Provider for RustupTargetProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> Result<PlannedAction> {
         Ok(plan_toolchain_action(
             "rustup-target",
             resource,
-            ledger_entry,
+            local_state_entry,
             observed,
             "add",
         ))
@@ -357,7 +357,7 @@ impl Provider for RustupTargetProvider {
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         _action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
         let (name, tc) = rustup_item_parts(resource);
         let mut args = vec!["target", "add", name.as_str()];
@@ -373,10 +373,10 @@ impl Provider for RustupTargetProvider {
                 message: format!("rustup target add failed: {}", out.stderr.trim()),
             });
         }
-        let provenance = ledger_entry
+        let provenance = local_state_entry
             .map(|e| e.provenance)
             .unwrap_or(Provenance::Installed);
-        let mut entry = LedgerEntry::new(
+        let mut entry = LocalStateEntry::new(
             "rustup-target",
             resource.resource_id().item_id(),
             provenance,
@@ -396,7 +396,7 @@ impl Provider for RustupTargetProvider {
         })
     }
 
-    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LedgerEntry) -> Result<ApplyOutcome> {
+    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LocalStateEntry) -> Result<ApplyOutcome> {
         let (name, tc) = rustup_entry_parts(entry);
         let mut args = vec!["target", "remove", name.as_str()];
         if let Some(t) = tc.as_deref() {

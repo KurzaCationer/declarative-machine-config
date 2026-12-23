@@ -16,17 +16,17 @@ use std::collections::BTreeMap;
 
 use dmc_core::model::{DesiredResource, ExecutionPhase, Provenance};
 use dmc_core::provider::{InspectState, PlannedAction, PlannedActionKind};
-use dmc_core::state::LedgerEntry;
+use dmc_core::state::LocalStateEntry;
 
 /// Shared helper to plan standard Phase 2 toolchain/extension actions from an `InspectState`.
 pub(crate) fn plan_toolchain_action(
     provider: &str,
     resource: &DesiredResource,
-    ledger_entry: Option<&LedgerEntry>,
+    local_state_entry: Option<&LocalStateEntry>,
     observed: &InspectState,
     verb: &str,
 ) -> PlannedAction {
-    let (kind, reason) = match (observed, ledger_entry) {
+    let (kind, reason) = match (observed, local_state_entry) {
         (InspectState::Absent, Some(e)) if e.provenance == Provenance::Installed => (
             PlannedActionKind::Reinstall,
             format!("managed {provider} resource missing; reinstalling"),
@@ -50,8 +50,8 @@ pub(crate) fn plan_toolchain_action(
     }
 }
 
-pub(crate) fn present_state(ledger_entry: Option<&LedgerEntry>) -> InspectState {
-    if ledger_entry.is_some() {
+pub(crate) fn present_state(local_state_entry: Option<&LocalStateEntry>) -> InspectState {
+    if local_state_entry.is_some() {
         InspectState::PresentMatching {
             content_hash: None,
             metadata: BTreeMap::new(),

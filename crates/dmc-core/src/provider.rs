@@ -9,7 +9,7 @@ use crate::command::CommandRunner;
 use crate::error::Result;
 use crate::model::{DesiredResource, ExecutionPhase, MachineFacts, ResourceId};
 use crate::secrets::SecretResolver;
-use crate::state::LedgerEntry;
+use crate::state::LocalStateEntry;
 
 /// Observed live state of a Resource *before* applying changes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,13 +87,13 @@ pub struct PlannedAction {
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum ApplyOutcome {
     Changed {
-        entry: Option<LedgerEntry>,
+        entry: Option<LocalStateEntry>,
         message: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         backup_path: Option<String>,
     },
     Unchanged {
-        entry: Option<LedgerEntry>,
+        entry: Option<LocalStateEntry>,
         message: String,
     },
     Pruned {
@@ -134,13 +134,13 @@ pub trait Provider: Send + Sync {
 
     fn requires_elevation(&self, action: &PlannedActionKind, resource: &DesiredResource) -> bool;
 
-    fn prune_requires_elevation(&self, _entry: &LedgerEntry) -> bool {
+    fn prune_requires_elevation(&self, _entry: &LocalStateEntry) -> bool {
         false
     }
 
-    /// Returns true if a `PreExisting` ledger entry records a prior state that this
+    /// Returns true if a `PreExisting` Local State entry records a prior state that this
     /// Provider should restore when the Resource is removed from config (e.g. OS settings).
-    fn can_prune_pre_existing(&self, _entry: &LedgerEntry) -> bool {
+    fn can_prune_pre_existing(&self, _entry: &LocalStateEntry) -> bool {
         false
     }
 
@@ -148,14 +148,14 @@ pub trait Provider: Send + Sync {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<InspectState>;
 
     fn plan(
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> Result<PlannedAction>;
 
@@ -164,12 +164,12 @@ pub trait Provider: Send + Sync {
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome>;
 
-    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LedgerEntry) -> Result<ApplyOutcome>;
+    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LocalStateEntry) -> Result<ApplyOutcome>;
 
-    fn plan_prune(&self, entry: &LedgerEntry) -> PlannedAction {
+    fn plan_prune(&self, entry: &LocalStateEntry) -> PlannedAction {
         PlannedAction {
             resource_id: entry.resource_id(),
             provider: entry.provider.clone(),

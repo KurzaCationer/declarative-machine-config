@@ -73,19 +73,36 @@ test ! -f "$TMP/task.ok"
 test -d "$TMP/checkout/.git"
 "$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke doctor
 
+# Assert output matches a grep pattern without piping directly to `grep -q`
+# (which closes the pipe on the first match and causes SIGPIPE / exit 141
+# under `set -o pipefail` whenever the producer writes additional lines).
+assert_matches() {
+  local output="$1"
+  local pattern="$2"
+  if ! grep -q -- "$pattern" <<<"$output"; then
+    echo "assertion failed: expected output matching /$pattern/, got:" >&2
+    printf '%s\n' "$output" >&2
+    exit 1
+  fi
+}
+
 # Milestone 3 smoke: monitor check/pause/resume/render, tray --once, Tier-2 doctor entries,
 # idempotent scripts/install.sh (zero redownloads on matching version), and self-update.
-"$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke monitor render --target linux --interval-minutes 15 --with-tray | grep -q "OnUnitActiveSec=15min"
-"$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke monitor check --format json | grep -q '"state"'
+RENDER_OUT="$("$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke monitor render --target linux --interval-minutes 15 --with-tray)"
+assert_matches "$RENDER_OUT" "OnUnitActiveSec=15min"
+CHECK_OUT="$("$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke monitor check --format json)"
+assert_matches "$CHECK_OUT" '"state"'
 test -f "$TMP/state/status.json"
 "$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke monitor pause
-"$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke monitor check --if-unpaused | grep -q "paused"
-"$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke tray --once | grep -q "Resume Checks"
+PAUSED_OUT="$("$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke monitor check --if-unpaused)"
+assert_matches "$PAUSED_OUT" "paused"
+TRAY_OUT="$("$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke tray --once)"
+assert_matches "$TRAY_OUT" "Resume Checks"
 "$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke monitor resume
 
 DOCTOR_OUT="$("$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke doctor)"
 for prov in apt dnf flatpak brew; do
-  echo "$DOCTOR_OUT" | grep -q "provider ${prov}:"
+  assert_matches "$DOCTOR_OUT" "provider ${prov}:"
 done
 
 mkdir -p "$TMP/release" "$TMP/install-bin"
@@ -116,11 +133,17 @@ while [ ! -s "$TMP/port" ]; do sleep 0.1; done
 PORT="$(cat "$TMP/port")"
 
 sh scripts/install.sh --version 0.1.0 --install-dir "$TMP/install-bin" --download-base-url "http://127.0.0.1:$PORT"
-"$TMP/install-bin/dmc" --version | grep -q "0.1.0"
+VER_OUT="$("$TMP/install-bin/dmc" --version)"
+assert_matches "$VER_OUT" "0.1.0"
 REQ_AFTER_FIRST="$(wc -l < "$TMP/req.log")"
 test "$REQ_AFTER_FIRST" -eq 2
-sh scripts/install.sh --version 0.1.0 --install-dir "$TMP/install-bin" --download-base-url "http://127.0.0.1:$PORT" | grep -q "skipping download"
+SECOND_INSTALL_OUT="$(sh scripts/install.sh --version 0.1.0 --install-dir "$TMP/install-bin" --download-base-url "http://127.0.0.1:$PORT")"
+assert_matches "$SECOND_INSTALL_OUT" "skipping download"
 REQ_AFTER_SECOND="$(wc -l < "$TMP/req.log")"
 test "$REQ_AFTER_SECOND" -eq "$REQ_AFTER_FIRST"
-"$DMC" self-update --version 0.2.0 --base-url "http://127.0.0.1:$PORT" --target-exe "$TMP/self-updated-dmc" | grep -q "0.1.0 -> 0.2.0"
+REINIT_OUT="$(sh scripts/install.sh --version 0.1.0 --install-dir "$TMP/install-bin" --download-base-url "http://127.0.0.1:$PORT" --repo-url https://example.invalid/dmc-state --dry-run)"
+assert_matches "$REINIT_OUT" "skipping download"
+assert_matches "$REINIT_OUT" "would run .* init https://example.invalid/dmc-state"
+UPDATE_OUT="$("$DMC" self-update --version 0.2.0 --base-url "http://127.0.0.1:$PORT" --target-exe "$TMP/self-updated-dmc")"
+assert_matches "$UPDATE_OUT" "0.1.0 -> 0.2.0"
 test -x "$TMP/self-updated-dmc"

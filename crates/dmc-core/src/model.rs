@@ -44,7 +44,7 @@ impl ExecutionPhase {
     }
 }
 
-/// Resource management lineage stored in the local State Ledger.
+/// Resource management lineage stored in the local Local State.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Provenance {
@@ -249,6 +249,8 @@ impl fmt::Display for ResourceOrigin {
 pub struct MachineFacts {
     pub os: String,
     pub distro: String,
+    #[serde(default)]
+    pub distro_like: Vec<String>,
     pub arch: String,
     pub hostname: String,
     pub username: String,
@@ -261,7 +263,7 @@ impl MachineFacts {
     pub fn detect(machine_id: impl Into<String>, profiles: Vec<String>) -> Self {
         let os = normalize_os(std::env::consts::OS);
         let arch = std::env::consts::ARCH.to_string();
-        let distro = detect_distro(&os);
+        let (distro, distro_like) = detect_distro_and_like(&os);
         let hostname = std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
             .ok()
@@ -277,6 +279,7 @@ impl MachineFacts {
         Self {
             os,
             distro,
+            distro_like,
             arch,
             hostname,
             username,
@@ -304,12 +307,17 @@ impl MachineFacts {
                 "macos" => "macos".to_string(),
                 _ => "unknown".to_string(),
             });
+        let distro_like = known_distro_like(&distro)
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
         let arch = declared_arch
             .map(str::to_string)
             .unwrap_or_else(|| std::env::consts::ARCH.to_string());
         Self {
             os,
             distro,
+            distro_like,
             arch,
             hostname: machine_id.to_string(),
             username: "user".to_string(),
@@ -322,6 +330,16 @@ impl MachineFacts {
         let mut map = std::collections::BTreeMap::new();
         map.insert("os".into(), toml::Value::String(self.os.clone()));
         map.insert("distro".into(), toml::Value::String(self.distro.clone()));
+        map.insert(
+            "distro_like".into(),
+            toml::Value::Array(
+                self.distro_like
+                    .iter()
+                    .cloned()
+                    .map(toml::Value::String)
+                    .collect(),
+            ),
+        );
         map.insert("arch".into(), toml::Value::String(self.arch.clone()));
         map.insert(
             "hostname".into(),
@@ -358,6 +376,41 @@ pub fn normalize_os(raw: &str) -> String {
     }
 }
 
+/// Fallback parent distro family tokens used when `/etc/os-release` is unavailable (e.g. offline validation).
+pub fn known_distro_like(distro: &str) -> &'static [&'static str] {
+    match distro.trim().to_ascii_lowercase().as_str() {
+        "cachyos" | "endeavouros" | "manjaro" | "garuda" | "artix" | "steamos" => &["arch"],
+        "ubuntu" | "linuxmint" | "pop" | "kali" | "raspbian" => &["debian"],
+        "nobara" | "bazzite" | "bluefin" | "aurora" => &["fedora"],
+        "rocky" | "almalinux" | "centos" => &["rhel", "fedora"],
+        _ => &[],
+    }
+}
+
+/// Parse `ID=` and `ID_LIKE=` tokens from `/etc/os-release` content.
+pub fn parse_os_release(content: &str) -> (Option<String>, Vec<String>) {
+    let mut id: Option<String> = None;
+    let mut id_like: Vec<String> = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("ID=") {
+            let val = rest.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+            if !val.is_empty() {
+                id = Some(val);
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("ID_LIKE=") {
+            let val = rest.trim().trim_matches(['"', '\'']);
+            for tok in val.split_whitespace() {
+                let lower = tok.to_ascii_lowercase();
+                if !lower.is_empty() && !id_like.contains(&lower) {
+                    id_like.push(lower);
+                }
+            }
+        }
+    }
+    (id, id_like)
+}
+
 fn read_trimmed(path: &str) -> Option<String> {
     std::fs::read_to_string(path)
         .ok()
@@ -365,21 +418,25 @@ fn read_trimmed(path: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn detect_distro(os: &str) -> String {
+fn detect_distro_and_like(os: &str) -> (String, Vec<String>) {
     if os == "windows" {
-        return "windows11".to_string();
+        return ("windows11".to_string(), Vec::new());
     }
     if os == "macos" {
-        return "macos".to_string();
+        return ("macos".to_string(), Vec::new());
     }
     if let Ok(content) = std::fs::read_to_string("/etc/os-release") {
-        for line in content.lines() {
-            if let Some(rest) = line.strip_prefix("ID=") {
-                return rest.trim().trim_matches('"').to_ascii_lowercase();
+        let (parsed_id, mut like) = parse_os_release(&content);
+        let distro = parsed_id.unwrap_or_else(|| os.to_string());
+        for fallback in known_distro_like(&distro) {
+            let tok = (*fallback).to_string();
+            if !like.contains(&tok) {
+                like.push(tok);
             }
         }
+        return (distro, like);
     }
-    os.to_string()
+    (os.to_string(), Vec::new())
 }
 
 /// Normalize a dotfile/directory/repo/etc target path cross-platform for collision detection and ResourceId keys.
@@ -992,5 +1049,34 @@ mod tests {
         assert!(hook.matches_resource(&ResourceId::new("dotfile", ".config/hypr/hyprland.conf")));
         assert!(hook.matches_resource(&ResourceId::new("pacman", "hyprland")));
         assert!(!hook.matches_resource(&ResourceId::new("dotfile", ".bashrc")));
+    }
+
+    #[test]
+    fn parses_os_release_id_like_and_matches_cachyos_as_arch() {
+        let cachy = "NAME=\"CachyOS Linux\"\nID=cachyos\nID_LIKE=arch\n";
+        let (id, like) = parse_os_release(cachy);
+        assert_eq!(id.as_deref(), Some("cachyos"));
+        assert_eq!(like, vec!["arch".to_string()]);
+
+        let when_arch = crate::manifest::WhenCondition {
+            os: vec!["linux".into()],
+            distro: vec!["arch".into()],
+            arch: vec![],
+        };
+        let facts = MachineFacts::for_validation(
+            "laptop-linux",
+            Some("linux"),
+            Some("cachyos"),
+            Some("x86_64"),
+            vec!["arch".into()],
+        );
+        assert_eq!(facts.distro, "cachyos");
+        assert!(facts.distro_like.contains(&"arch".to_string()));
+        assert!(when_arch.matches(&facts.os, &facts.distro, &facts.distro_like, &facts.arch));
+
+        let multi = "ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\n";
+        let (rid, rlike) = parse_os_release(multi);
+        assert_eq!(rid.as_deref(), Some("rocky"));
+        assert_eq!(rlike, vec!["rhel", "centos", "fedora"]);
     }
 }

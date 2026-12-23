@@ -9,7 +9,7 @@ use dmc_core::engine::build_plan;
 use dmc_core::provider::ProviderContext;
 use dmc_core::resolver::{load_local_vars, resolve_machine_from_repo};
 use dmc_core::secrets::PlaceholderSecretResolver;
-use dmc_core::state::StateLedger;
+use dmc_core::state::LocalState;
 use dmc_core::status::{SyncHealth, SyncStatus};
 use dmc_providers::default_provider_registry;
 use serde::{Deserialize, Serialize};
@@ -133,7 +133,7 @@ pub fn compute_sync_status(
     configured_machine: Option<&str>,
 ) -> SyncStatus {
     let git_state = git_ops::inspect_git(runner, repo_dir);
-    let ledger = StateLedger::load(&state_dir.join("state.json")).unwrap_or_default();
+    let local_state = LocalState::load(&state_dir.join("state.json")).unwrap_or_default();
     let mut errors = Vec::new();
     let mut pending_actions = 0;
     let mut orphan_count = 0;
@@ -159,7 +159,7 @@ pub fn compute_sync_status(
                     interactive: false,
                     read_only: true,
                 };
-                match build_plan(&ctx, &resolved, &ledger, &providers, None) {
+                match build_plan(&ctx, &resolved, &local_state, &providers, None) {
                     Ok(plan) => {
                         pending_actions = plan.mutating_count();
                         orphan_count = plan.orphan_count();
@@ -192,7 +192,7 @@ pub fn compute_sync_status(
     } else if git_state.dirty {
         (
             SyncHealth::Dirty,
-            "local config repository has uncommitted edits".to_string(),
+            "local state repository has uncommitted edits".to_string(),
         )
     } else {
         (SyncHealth::Converged, "converged".to_string())
@@ -208,7 +208,7 @@ pub fn compute_sync_status(
         pending_actions,
         orphan_count,
         drifted_dotfiles,
-        last_sync_at: ledger.last_sync_at,
+        last_sync_at: local_state.last_sync_at,
         checked_at: Utc::now(),
         summary,
         errors,

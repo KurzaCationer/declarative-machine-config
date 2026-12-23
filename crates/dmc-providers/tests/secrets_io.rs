@@ -247,8 +247,8 @@ fn dotfile_provider_decrypts_age_template_and_keeps_read_only_noninteractive() {
     };
     assert!(entry.contains_secrets);
     assert!(entry.base_snapshot_hash.is_none());
-    let ledger_json = serde_json::to_string(&entry).unwrap();
-    assert!(!ledger_json.contains("LIVE_SECRET_TOKEN"));
+    let local_state_json = serde_json::to_string(&entry).unwrap();
+    assert!(!local_state_json.contains("LIVE_SECRET_TOKEN"));
     assert_eq!(
         std::fs::read_to_string(home.join(".secret.conf")).unwrap(),
         "user=alice\ntoken=LIVE_SECRET_TOKEN\n"

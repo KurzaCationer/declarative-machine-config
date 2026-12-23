@@ -10,7 +10,7 @@ use crate::model::{
 };
 use crate::provider::{ApplyOutcome, PlannedAction, PlannedActionKind, Provider, ProviderContext};
 use crate::resolver::ResolvedMachine;
-use crate::state::{LedgerEntry, StateLedger};
+use crate::state::{LocalState, LocalStateEntry};
 use crate::worker::{WorkerRequest, WorkerResponse};
 
 #[derive(Debug, Clone, Default)]
@@ -23,16 +23,16 @@ pub struct SyncOptions {
     pub repo_commit: Option<String>,
 }
 
-/// Planned operation paired with either its DesiredResource or Orphan LedgerEntry.
+/// Planned operation paired with either its DesiredResource or Orphan LocalStateEntry.
 #[derive(Debug, Clone)]
 pub enum PlanItem {
     Desired {
         resource: DesiredResource,
-        ledger_entry: Option<LedgerEntry>,
+        local_state_entry: Option<LocalStateEntry>,
         action: PlannedAction,
     },
     Prune {
-        ledger_entry: LedgerEntry,
+        local_state_entry: LocalStateEntry,
         action: PlannedAction,
     },
 }
@@ -139,7 +139,7 @@ pub trait ElevationSession {
 pub fn build_plan(
     ctx: &ProviderContext<'_>,
     resolved: &ResolvedMachine,
-    ledger: &StateLedger,
+    local_state: &LocalState,
     providers: &BTreeMap<String, Box<dyn Provider>>,
     only: Option<&str>,
 ) -> Result<SyncPlan> {
@@ -160,19 +160,19 @@ pub fn build_plan(
             continue;
         };
 
-        let ledger_entry = ledger.get(&id).cloned();
-        let observed = provider.inspect(ctx, resource, ledger_entry.as_ref())?;
-        let action = provider.plan(ctx, resource, ledger_entry.as_ref(), &observed)?;
+        let local_state_entry = local_state.get(&id).cloned();
+        let observed = provider.inspect(ctx, resource, local_state_entry.as_ref())?;
+        let action = provider.plan(ctx, resource, local_state_entry.as_ref(), &observed)?;
         plan.items.push(PlanItem::Desired {
             resource: resource.clone(),
-            ledger_entry,
+            local_state_entry,
             action,
         });
     }
 
     // Phase 6: schedule Orphans (tool-installed resources or reversible OS settings with prior state).
-    let mut prunes: Vec<(u8, String, LedgerEntry, PlannedAction)> = Vec::new();
-    for (id, entry) in &ledger.resources {
+    let mut prunes: Vec<(u8, String, LocalStateEntry, PlannedAction)> = Vec::new();
+    for (id, entry) in &local_state.resources {
         if active_ids.contains(id) {
             continue;
         }
@@ -200,9 +200,9 @@ pub fn build_plan(
 
     // Reverse dependency order for pruning across Phases 1..=5.
     prunes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    for (_, _, ledger_entry, action) in prunes {
+    for (_, _, local_state_entry, action) in prunes {
         plan.items.push(PlanItem::Prune {
-            ledger_entry,
+            local_state_entry,
             action,
         });
     }
@@ -222,10 +222,12 @@ pub fn build_plan(
                     .then_with(|| ra.resource_id().cmp(&rb.resource_id())),
                 (
                     PlanItem::Prune {
-                        ledger_entry: ea, ..
+                        local_state_entry: ea,
+                        ..
                     },
                     PlanItem::Prune {
-                        ledger_entry: eb, ..
+                        local_state_entry: eb,
+                        ..
                     },
                 ) => prune_priority(&ea.provider)
                     .cmp(&prune_priority(&eb.provider))
@@ -262,7 +264,7 @@ pub fn build_plan(
     Ok(plan)
 }
 
-fn entry_matches_only_filter(entry: &LedgerEntry, filter: &str) -> bool {
+fn entry_matches_only_filter(entry: &LocalStateEntry, filter: &str) -> bool {
     if entry.provider == filter {
         return true;
     }
@@ -328,7 +330,7 @@ fn prune_priority(provider: &str) -> u8 {
 pub fn execute_plan<F>(
     ctx: &ProviderContext<'_>,
     plan: &SyncPlan,
-    ledger: &mut StateLedger,
+    local_state: &mut LocalState,
     state_path: &Path,
     providers: &BTreeMap<String, Box<dyn Provider>>,
     options: &SyncOptions,
@@ -340,15 +342,26 @@ where
     let mut report = SyncExecutionReport::default();
     let mut elevation: Option<Box<dyn ElevationSession>> = None;
     let mut changed_ids: BTreeSet<ResourceId> = BTreeSet::new();
+    let mut packages_changed = false;
+    let mut refreshed_after_packages = false;
 
-    if !options.dry_run && ledger.machine_id.is_none() && !options.machine_id.is_empty() {
-        ledger.machine_id = Some(options.machine_id.clone());
+    if !options.dry_run && local_state.machine_id.is_none() && !options.machine_id.is_empty() {
+        local_state.machine_id = Some(options.machine_id.clone());
     }
 
     for item in &plan.items {
         let action = item.action();
         if action.kind == PlannedActionKind::Noop || action.kind == PlannedActionKind::Skip {
             continue;
+        }
+
+        if !options.dry_run
+            && packages_changed
+            && !refreshed_after_packages
+            && action.phase > ExecutionPhase::Packages
+        {
+            ctx.runner.refresh_path();
+            refreshed_after_packages = true;
         }
 
         if options.dry_run {
@@ -382,16 +395,18 @@ where
             let req = match item {
                 PlanItem::Desired {
                     resource,
-                    ledger_entry,
+                    local_state_entry,
                     action,
                 } => WorkerRequest::Apply {
                     resource: Box::new(resource.clone()),
                     action: Box::new(action.clone()),
-                    ledger_entry: ledger_entry.clone().map(Box::new),
+                    local_state_entry: local_state_entry.clone().map(Box::new),
                     yes: options.yes,
                 },
-                PlanItem::Prune { ledger_entry, .. } => WorkerRequest::Prune {
-                    ledger_entry: Box::new(ledger_entry.clone()),
+                PlanItem::Prune {
+                    local_state_entry, ..
+                } => WorkerRequest::Prune {
+                    local_state_entry: Box::new(local_state_entry.clone()),
                     yes: options.yes,
                 },
             };
@@ -415,19 +430,25 @@ where
                         entry: Some(entry), ..
                     } => {
                         changed_ids.insert(action.resource_id.clone());
-                        ledger.record_and_save(state_path, entry.clone())?;
+                        if action.phase == ExecutionPhase::Packages {
+                            packages_changed = true;
+                        }
+                        local_state.record_and_save(state_path, entry.clone())?;
                     }
                     ApplyOutcome::Changed { entry: None, .. } => {
                         changed_ids.insert(action.resource_id.clone());
+                        if action.phase == ExecutionPhase::Packages {
+                            packages_changed = true;
+                        }
                     }
                     ApplyOutcome::Unchanged {
                         entry: Some(entry), ..
                     } => {
-                        ledger.record_and_save(state_path, entry.clone())?;
+                        local_state.record_and_save(state_path, entry.clone())?;
                     }
                     ApplyOutcome::Pruned { .. } => {
                         changed_ids.insert(action.resource_id.clone());
-                        ledger.remove_and_save(state_path, &action.resource_id)?;
+                        local_state.remove_and_save(state_path, &action.resource_id)?;
                     }
                     ApplyOutcome::Unchanged { entry: None, .. } | ApplyOutcome::Skipped { .. } => {}
                 }
@@ -529,11 +550,11 @@ where
     }
 
     if !options.dry_run {
-        ledger.last_sync_at = Some(Utc::now());
+        local_state.last_sync_at = Some(Utc::now());
         if let Some(commit) = &options.repo_commit {
-            ledger.last_repo_commit = Some(commit.clone());
+            local_state.last_repo_commit = Some(commit.clone());
         }
-        ledger.save_atomic(state_path)?;
+        local_state.save_atomic(state_path)?;
     }
 
     Ok(report)
@@ -582,16 +603,16 @@ fn execute_local_item(
     match item {
         PlanItem::Desired {
             resource,
-            ledger_entry,
+            local_state_entry,
             action,
         } => {
             if action.kind == PlannedActionKind::RecordPreExisting {
-                let mut entry = LedgerEntry::new(
+                let mut entry = LocalStateEntry::new(
                     resource.provider(),
                     resource.resource_id().item_id(),
                     Provenance::PreExisting,
                 );
-                if let Some(existing) = ledger_entry {
+                if let Some(existing) = local_state_entry {
                     entry = existing.clone();
                     entry.provenance = Provenance::PreExisting;
                 }
@@ -600,10 +621,12 @@ fn execute_local_item(
                     message: format!("recorded {} as pre-existing", resource.resource_id()),
                 })
             } else {
-                provider.apply(ctx, resource, action, ledger_entry.as_ref())
+                provider.apply(ctx, resource, action, local_state_entry.as_ref())
             }
         }
-        PlanItem::Prune { ledger_entry, .. } => provider.prune(ctx, ledger_entry),
+        PlanItem::Prune {
+            local_state_entry, ..
+        } => provider.prune(ctx, local_state_entry),
     }
 }
 

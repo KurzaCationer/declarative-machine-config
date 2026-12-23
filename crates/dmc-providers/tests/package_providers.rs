@@ -8,7 +8,7 @@ use dmc_core::model::{
 };
 use dmc_core::test_support::FakeCommandRunner;
 use dmc_core::{
-    ApplyOutcome, InspectState, LedgerEntry, PlaceholderSecretResolver, PlannedActionKind,
+    ApplyOutcome, InspectState, LocalStateEntry, PlaceholderSecretResolver, PlannedActionKind,
     Provider, ProviderContext,
 };
 use dmc_providers::{
@@ -248,7 +248,7 @@ fn scoop_buckets_apps_and_choco_exact_matching_and_elevation() {
         choco_provider.inspect(&ctx, &choco_res, None).unwrap(),
         InspectState::PresentPreExisting { .. }
     ));
-    let choco_entry = LedgerEntry::new("choco", "7zip", Provenance::Installed);
+    let choco_entry = LocalStateEntry::new("choco", "7zip", Provenance::Installed);
     assert!(choco_provider.prune_requires_elevation(&choco_entry));
     runner.stub_exact("choco uninstall 7zip -y", CommandOutput::ok(""));
     let _ = choco_provider.prune(&ctx, &choco_entry).unwrap();

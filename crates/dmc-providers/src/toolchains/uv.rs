@@ -3,7 +3,7 @@ use dmc_core::model::{DesiredResource, ExecutionPhase, Provenance};
 use dmc_core::provider::{
     ApplyOutcome, InspectState, PlannedAction, PlannedActionKind, Provider, ProviderContext,
 };
-use dmc_core::state::LedgerEntry;
+use dmc_core::state::LocalStateEntry;
 use dmc_core::{CoreError, Result};
 
 use super::{normalize_py_name, plan_toolchain_action, present_state};
@@ -45,7 +45,7 @@ impl Provider for UvProvider {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<InspectState> {
         if ctx.runner.which("uv").is_none() {
             return Ok(InspectState::Absent);
@@ -53,7 +53,7 @@ impl Provider for UvProvider {
         let spec = resource.resource_id().item_id().to_string();
         let out = ctx.runner.run(&CommandSpec::new("uv", ["tool", "list"]))?;
         if out.success() && uv_tool_list_has(&out.stdout, &spec) {
-            Ok(present_state(ledger_entry))
+            Ok(present_state(local_state_entry))
         } else {
             Ok(InspectState::Absent)
         }
@@ -63,13 +63,13 @@ impl Provider for UvProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> Result<PlannedAction> {
         Ok(plan_toolchain_action(
             "uv",
             resource,
-            ledger_entry,
+            local_state_entry,
             observed,
             "install",
         ))
@@ -80,7 +80,7 @@ impl Provider for UvProvider {
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         _action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
         let spec = resource.resource_id().item_id().to_string();
         let out = ctx
@@ -93,17 +93,17 @@ impl Provider for UvProvider {
                 message: format!("uv tool install failed: {}", out.stderr.trim()),
             });
         }
-        let provenance = ledger_entry
+        let provenance = local_state_entry
             .map(|e| e.provenance)
             .unwrap_or(Provenance::Installed);
         Ok(ApplyOutcome::Changed {
-            entry: Some(LedgerEntry::new("uv", &spec, provenance)),
+            entry: Some(LocalStateEntry::new("uv", &spec, provenance)),
             message: format!("installed uv:{spec}"),
             backup_path: None,
         })
     }
 
-    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LedgerEntry) -> Result<ApplyOutcome> {
+    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LocalStateEntry) -> Result<ApplyOutcome> {
         let name = normalize_py_name(&entry.id);
         let out = ctx
             .runner

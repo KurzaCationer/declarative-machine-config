@@ -10,7 +10,7 @@ use dmc_core::provider::{
     ApplyOutcome, InspectState, PlannedAction, PlannedActionKind, Provider, ProviderContext,
     ProviderHealth,
 };
-use dmc_core::state::LedgerEntry;
+use dmc_core::state::LocalStateEntry;
 use dmc_core::{CoreError, GitUpdateMode, Result};
 
 /// Managed directories Provider (Phase 3).
@@ -66,7 +66,7 @@ impl Provider for DirectoryProvider {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<InspectState> {
         let DesiredResource::Directory(dir) = resource else {
             return Err(CoreError::Provider {
@@ -110,7 +110,7 @@ impl Provider for DirectoryProvider {
             }
         }
 
-        if ledger_entry.is_some() {
+        if local_state_entry.is_some() {
             Ok(InspectState::PresentMatching {
                 content_hash: None,
                 metadata: BTreeMap::new(),
@@ -127,10 +127,10 @@ impl Provider for DirectoryProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> Result<PlannedAction> {
-        let (kind, reason) = match (observed, ledger_entry) {
+        let (kind, reason) = match (observed, local_state_entry) {
             (InspectState::Absent, Some(e)) if e.provenance == Provenance::Installed => (
                 PlannedActionKind::Reinstall,
                 "managed directory missing; recreating".to_string(),
@@ -173,7 +173,7 @@ impl Provider for DirectoryProvider {
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         _action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
         let DesiredResource::Directory(dir) = resource else {
             return Err(CoreError::Provider {
@@ -201,12 +201,14 @@ impl Provider for DirectoryProvider {
             let mode = parse_octal_mode(mode_str)?;
             set_dir_mode(&target, mode)?;
         }
-        let provenance = ledger_entry.map(|e| e.provenance).unwrap_or(if existed {
-            Provenance::PreExisting
-        } else {
-            Provenance::Installed
-        });
-        let entry = LedgerEntry::new("directory", &dir.path_normalized, provenance);
+        let provenance = local_state_entry
+            .map(|e| e.provenance)
+            .unwrap_or(if existed {
+                Provenance::PreExisting
+            } else {
+                Provenance::Installed
+            });
+        let entry = LocalStateEntry::new("directory", &dir.path_normalized, provenance);
         Ok(ApplyOutcome::Changed {
             entry: Some(entry),
             message: if existed {
@@ -218,7 +220,7 @@ impl Provider for DirectoryProvider {
         })
     }
 
-    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LedgerEntry) -> Result<ApplyOutcome> {
+    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LocalStateEntry) -> Result<ApplyOutcome> {
         let target = expand_target_path(&entry.id, ctx.home_dir);
         if !target.exists() {
             return Ok(ApplyOutcome::Pruned {
@@ -284,7 +286,7 @@ impl Provider for GitRepoProvider {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<InspectState> {
         let DesiredResource::GitRepo(repo) = resource else {
             return Err(CoreError::Provider {
@@ -307,7 +309,7 @@ impl Provider for GitRepoProvider {
         }
 
         if repo.update == GitUpdateMode::None {
-            return if ledger_entry.is_some() {
+            return if local_state_entry.is_some() {
                 Ok(InspectState::PresentMatching {
                     content_hash: None,
                     metadata: BTreeMap::new(),
@@ -373,7 +375,7 @@ impl Provider for GitRepoProvider {
             });
         }
 
-        if ledger_entry.is_some() {
+        if local_state_entry.is_some() {
             Ok(InspectState::PresentMatching {
                 content_hash: None,
                 metadata: BTreeMap::new(),
@@ -390,10 +392,10 @@ impl Provider for GitRepoProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> Result<PlannedAction> {
-        let (kind, reason) = match (observed, ledger_entry) {
+        let (kind, reason) = match (observed, local_state_entry) {
             (InspectState::Absent, Some(e)) if e.provenance == Provenance::Installed => (
                 PlannedActionKind::Reinstall,
                 "managed git repository missing; cloning".to_string(),
@@ -437,7 +439,7 @@ impl Provider for GitRepoProvider {
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
         let DesiredResource::GitRepo(repo) = resource else {
             return Err(CoreError::Provider {
@@ -471,10 +473,10 @@ impl Provider for GitRepoProvider {
                     message: format!("git clone failed: {}", out.stderr.trim()),
                 });
             }
-            let provenance = ledger_entry
+            let provenance = local_state_entry
                 .map(|e| e.provenance)
                 .unwrap_or(Provenance::Installed);
-            let mut entry = LedgerEntry::new("git-repo", &repo.target_normalized, provenance);
+            let mut entry = LocalStateEntry::new("git-repo", &repo.target_normalized, provenance);
             entry
                 .metadata
                 .insert("url".into(), serde_json::Value::String(repo.url.clone()));
@@ -514,10 +516,10 @@ impl Provider for GitRepoProvider {
                 ),
             });
         }
-        let provenance = ledger_entry
+        let provenance = local_state_entry
             .map(|e| e.provenance)
             .unwrap_or(Provenance::PreExisting);
-        let mut entry = LedgerEntry::new("git-repo", &repo.target_normalized, provenance);
+        let mut entry = LocalStateEntry::new("git-repo", &repo.target_normalized, provenance);
         entry
             .metadata
             .insert("url".into(), serde_json::Value::String(repo.url.clone()));
@@ -528,7 +530,7 @@ impl Provider for GitRepoProvider {
         })
     }
 
-    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LedgerEntry) -> Result<ApplyOutcome> {
+    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LocalStateEntry) -> Result<ApplyOutcome> {
         // Safety invariant: NEVER delete local git checkouts on prune — untrack + warn.
         let target = expand_target_path(&entry.id, ctx.home_dir);
         Ok(ApplyOutcome::Pruned {

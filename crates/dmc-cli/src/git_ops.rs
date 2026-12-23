@@ -60,7 +60,10 @@ pub fn pull_ff_only_if_clean(runner: &dyn CommandRunner, repo_dir: &Path) -> Opt
         return None;
     }
     if state.dirty {
-        return Some("local config repository has uncommitted changes; applying working tree without pulling".to_string());
+        return Some(
+            "local state repository has uncommitted changes; applying working tree without pulling"
+                .to_string(),
+        );
     }
     let repo_str = repo_dir.to_string_lossy().into_owned();
     let has_upstream = runner

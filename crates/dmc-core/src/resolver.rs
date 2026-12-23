@@ -25,7 +25,7 @@ pub struct DanglingExclude {
     pub normalized_id: String,
 }
 
-/// All parsed manifests loaded from a Config Repository.
+/// All parsed manifests loaded from a State Repository.
 #[derive(Debug, Clone)]
 pub struct RepoManifests {
     pub repo_dir: PathBuf,
@@ -85,7 +85,7 @@ pub fn load_local_overrides(path: &Path) -> Result<LocalOverrides> {
     })
 }
 
-/// Load optional untracked local-only variable overrides from `local.toml` outside the Config Repo.
+/// Load optional untracked local-only variable overrides from `local.toml` outside the State Repo.
 pub fn load_local_vars(path: &Path) -> Result<BTreeMap<String, toml::Value>> {
     Ok(load_local_overrides(path)?.vars)
 }
@@ -236,7 +236,14 @@ pub fn resolve_machine_from_repo(
             f.os = crate::model::normalize_os(os);
         }
         if let Some(distro) = &machine.distro {
-            f.distro = distro.to_ascii_lowercase();
+            let normalized = distro.to_ascii_lowercase();
+            if normalized != f.distro {
+                f.distro_like = crate::model::known_distro_like(&normalized)
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+            }
+            f.distro = normalized;
         }
         if let Some(arch) = &machine.arch {
             f.arch = arch.clone();
@@ -629,7 +636,7 @@ fn visit_profile(
         })?;
 
     if let Some(cond) = &manifest.when
-        && !cond.matches(&facts.os, &facts.distro, &facts.arch)
+        && !cond.matches(&facts.os, &facts.distro, &facts.distro_like, &facts.arch)
     {
         return Ok(());
     }

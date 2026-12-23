@@ -3,7 +3,7 @@ use dmc_core::model::{DesiredResource, ExecutionPhase, Provenance};
 use dmc_core::provider::{
     ApplyOutcome, InspectState, PlannedAction, PlannedActionKind, Provider, ProviderContext,
 };
-use dmc_core::state::LedgerEntry;
+use dmc_core::state::LocalStateEntry;
 use dmc_core::{CoreError, Result};
 
 use super::{parse_scoped_package_name, plan_toolchain_action, present_state};
@@ -68,7 +68,7 @@ impl Provider for NpmProvider {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<InspectState> {
         if ctx.runner.which("npm").is_none() {
             return Ok(InspectState::Absent);
@@ -79,7 +79,7 @@ impl Provider for NpmProvider {
             ["list", "-g", "--depth=0", "--json"],
         ))?;
         if out.success() && npm_has_package(&out.stdout, &spec) {
-            Ok(present_state(ledger_entry))
+            Ok(present_state(local_state_entry))
         } else {
             Ok(InspectState::Absent)
         }
@@ -89,13 +89,13 @@ impl Provider for NpmProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> Result<PlannedAction> {
         Ok(plan_toolchain_action(
             "npm",
             resource,
-            ledger_entry,
+            local_state_entry,
             observed,
             "install",
         ))
@@ -106,7 +106,7 @@ impl Provider for NpmProvider {
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         _action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
         let spec = resource.resource_id().item_id().to_string();
         let out = ctx
@@ -119,17 +119,17 @@ impl Provider for NpmProvider {
                 message: format!("npm install -g failed: {}", out.stderr.trim()),
             });
         }
-        let provenance = ledger_entry
+        let provenance = local_state_entry
             .map(|e| e.provenance)
             .unwrap_or(Provenance::Installed);
         Ok(ApplyOutcome::Changed {
-            entry: Some(LedgerEntry::new("npm", &spec, provenance)),
+            entry: Some(LocalStateEntry::new("npm", &spec, provenance)),
             message: format!("installed npm:{spec}"),
             backup_path: None,
         })
     }
 
-    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LedgerEntry) -> Result<ApplyOutcome> {
+    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LocalStateEntry) -> Result<ApplyOutcome> {
         let name = parse_scoped_package_name(&entry.id);
         let out = ctx
             .runner
@@ -183,7 +183,7 @@ impl Provider for PnpmProvider {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<InspectState> {
         if ctx.runner.which("pnpm").is_none() {
             return Ok(InspectState::Absent);
@@ -193,7 +193,7 @@ impl Provider for PnpmProvider {
             .runner
             .run(&CommandSpec::new("pnpm", ["list", "-g", "--json"]))?;
         if out.success() && pnpm_has_package(&out.stdout, &spec) {
-            Ok(present_state(ledger_entry))
+            Ok(present_state(local_state_entry))
         } else {
             Ok(InspectState::Absent)
         }
@@ -203,13 +203,13 @@ impl Provider for PnpmProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> Result<PlannedAction> {
         Ok(plan_toolchain_action(
             "pnpm",
             resource,
-            ledger_entry,
+            local_state_entry,
             observed,
             "add",
         ))
@@ -220,7 +220,7 @@ impl Provider for PnpmProvider {
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         _action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
         let spec = resource.resource_id().item_id().to_string();
         let out = ctx
@@ -233,17 +233,17 @@ impl Provider for PnpmProvider {
                 message: format!("pnpm add -g failed: {}", out.stderr.trim()),
             });
         }
-        let provenance = ledger_entry
+        let provenance = local_state_entry
             .map(|e| e.provenance)
             .unwrap_or(Provenance::Installed);
         Ok(ApplyOutcome::Changed {
-            entry: Some(LedgerEntry::new("pnpm", &spec, provenance)),
+            entry: Some(LocalStateEntry::new("pnpm", &spec, provenance)),
             message: format!("installed pnpm:{spec}"),
             backup_path: None,
         })
     }
 
-    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LedgerEntry) -> Result<ApplyOutcome> {
+    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LocalStateEntry) -> Result<ApplyOutcome> {
         let name = parse_scoped_package_name(&entry.id);
         let out = ctx
             .runner

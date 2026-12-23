@@ -22,7 +22,7 @@ use dmc_core::resolver::{
     load_local_overrides, load_local_vars, load_repo_manifests, resolve_machine_from_repo,
 };
 use dmc_core::secrets::{PlaceholderSecretResolver, SecretResolver};
-use dmc_core::state::StateLedger;
+use dmc_core::state::LocalState;
 use dmc_core::status::SyncStatus;
 use dmc_core::validate::{ValidationOptions, ValidationSeverity, validate_repo};
 use dmc_providers::{
@@ -40,7 +40,7 @@ use crate::paths::{LocalConfig, resolve_paths};
     about = "Declarative Machine Config — cross-platform packages, dotfiles, and OS settings"
 )]
 struct Cli {
-    /// Override Config Repository checkout path.
+    /// Override State Repository checkout path.
     #[arg(long, global = true, env = "DMC_REPO_DIR")]
     repo_dir: Option<PathBuf>,
 
@@ -58,15 +58,15 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Initialize local Config Repository checkout and select/scaffold a Machine manifest.
+    /// Initialize local State Repository checkout and select/scaffold a Machine manifest.
     Init {
-        /// Optional git URL of the Config Repository.
+        /// Optional git URL of the State Repository.
         repo_url: Option<String>,
         /// Auto-accept prompts and use suggested Machine ID if omitted.
         #[arg(long)]
         yes: bool,
     },
-    /// Converge this Machine with its Config Repository.
+    /// Converge this Machine with its State Repository.
     Sync {
         /// Show planned actions and diffs without applying or elevating.
         #[arg(long)]
@@ -97,7 +97,7 @@ enum Commands {
         #[command(subcommand)]
         action: MonitorCommands,
     },
-    /// Pull local edits or untracked files/packages back into the Config Repository.
+    /// Pull local edits or untracked files/packages back into the State Repository.
     Capture {
         /// File path or `<provider>:<package>` identifier.
         target: String,
@@ -128,7 +128,7 @@ enum Commands {
         #[arg(long)]
         only: Option<String>,
     },
-    /// Check Provider health, Config Repo validity, elevation state, and State Ledger integrity.
+    /// Check Provider health, State Repo validity, elevation state, and Local State integrity.
     Doctor,
     /// Run the native desktop Drift indicator tray icon.
     Tray {
@@ -136,9 +136,9 @@ enum Commands {
         #[arg(long)]
         once: bool,
     },
-    /// Print the resolved local Config Repository path.
+    /// Print the resolved local State Repository path.
     RepoPath,
-    /// Run a git command inside the local Config Repository.
+    /// Run a git command inside the local State Repository.
     Git {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -148,9 +148,15 @@ enum Commands {
         /// GitHub repository hosting releases (`owner/repo`).
         #[arg(long, default_value = self_update::DEFAULT_RELEASE_REPO)]
         repo: String,
-        /// Target release version or tag (defaults to latest).
-        #[arg(long)]
+        /// Target release version or tag (defaults to the current channel's latest).
+        #[arg(long, conflicts_with_all = ["nightly", "stable"])]
         version: Option<String>,
+        /// Update to (or switch to) the latest nightly prerelease.
+        #[arg(long, conflicts_with_all = ["stable", "version"])]
+        nightly: bool,
+        /// Update to (or switch to) the latest stable release.
+        #[arg(long, conflicts_with_all = ["nightly", "version"])]
+        stable: bool,
         /// Check whether an update is available without downloading.
         #[arg(long)]
         check: bool,
@@ -168,6 +174,10 @@ enum Commands {
         endpoint: String,
         #[arg(long)]
         token_file: PathBuf,
+        #[arg(long)]
+        home_dir: Option<PathBuf>,
+        #[arg(long)]
+        machine_id: Option<String>,
         #[arg(long)]
         aur_helper: String,
     },
@@ -242,7 +252,7 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
     let (home_dir, state_dir, repo_dir, configured_machine) =
         resolve_paths(cli.repo_dir, cli.state_dir, cli.machine)?;
-    let runner = SystemCommandRunner;
+    let runner = SystemCommandRunner::default();
     let interactive = io::stdin().is_terminal();
 
     match cli.command {
@@ -266,6 +276,8 @@ fn run() -> Result<()> {
         Commands::SelfUpdate {
             repo,
             version,
+            nightly,
+            stable,
             check,
             base_url,
             target_exe,
@@ -274,11 +286,20 @@ fn run() -> Result<()> {
                 Some(p) => p,
                 None => std::env::current_exe().context("failed to locate current dmc binary")?,
             };
+            let current_version = env!("CARGO_PKG_VERSION").to_string();
+            let channel = if nightly {
+                self_update::ReleaseChannel::Nightly
+            } else if stable {
+                self_update::ReleaseChannel::Stable
+            } else {
+                self_update::ReleaseChannel::from_version(&current_version)
+            };
             let opts = self_update::UpdateOptions {
                 release_repo: repo,
                 requested_version: version,
+                channel,
                 base_url,
-                current_version: env!("CARGO_PKG_VERSION").to_string(),
+                current_version,
                 target_exe: exe,
                 check_only: check,
                 os: std::env::consts::OS.to_string(),
@@ -454,9 +475,14 @@ fn run() -> Result<()> {
         Commands::ElevatedWorker {
             endpoint,
             token_file,
+            home_dir: worker_home_dir,
+            machine_id: worker_machine_id,
             aur_helper,
         } => {
-            let machine_id = configured_machine.unwrap_or_else(|| "unknown".to_string());
+            let home_dir = worker_home_dir.unwrap_or(home_dir);
+            let machine_id = worker_machine_id
+                .or(configured_machine)
+                .unwrap_or_else(|| "unknown".to_string());
             let local_overrides =
                 load_local_overrides(&state_dir.join("local.toml")).unwrap_or_default();
             let resolved_opt =
@@ -474,8 +500,9 @@ fn run() -> Result<()> {
                 .map(|r| r.secrets_config.clone())
                 .unwrap_or_default();
             secrets_cfg.merge_from(&local_overrides.secrets);
-            let pass_resolver: Arc<dyn SecretResolver> =
-                Arc::new(ProtonPassResolver::new(Arc::new(SystemCommandRunner)));
+            let pass_resolver: Arc<dyn SecretResolver> = Arc::new(ProtonPassResolver::new(
+                Arc::new(SystemCommandRunner::default()),
+            ));
             let secrets: Arc<dyn SecretResolver> = Arc::new(CompositeSecretResolver::new(
                 pass_resolver,
                 secrets_cfg,
@@ -541,6 +568,7 @@ fn ensure_git_installed(runner: &dyn CommandRunner, yes: bool, interactive: bool
         if !out.success() {
             bail!("failed to install git via winget: {}", out.stderr.trim());
         }
+        runner.refresh_path();
         return Ok(());
     }
     bail!("git is not installed on PATH; install git and re-run `dmc init`");
@@ -634,7 +662,7 @@ fn cmd_init(
         }
     } else {
         if !manifests.machines.is_empty() {
-            eprintln!("Existing machines in Config Repository:");
+            eprintln!("Existing machines in State Repository:");
             for k in manifests.machines.keys() {
                 eprintln!("  - {k}");
             }
@@ -699,7 +727,7 @@ fn cmd_sync(
     let mut resolved =
         resolve_machine_from_repo(repo_dir, machine_id, None, &local_overrides.vars)?;
     resolved.secrets_config.merge_from(&local_overrides.secrets);
-    let mut ledger = StateLedger::load(&state_path)?;
+    let mut local_state = LocalState::load(&state_path)?;
     let providers = default_provider_registry(None, None);
     let git_state = git_ops::inspect_git(runner, repo_dir);
 
@@ -707,8 +735,9 @@ fn cmd_sync(
     let secrets: Arc<dyn SecretResolver> = if dry_run {
         Arc::new(PlaceholderSecretResolver)
     } else {
-        let pass_resolver: Arc<dyn SecretResolver> =
-            Arc::new(ProtonPassResolver::new(Arc::new(SystemCommandRunner)));
+        let pass_resolver: Arc<dyn SecretResolver> = Arc::new(ProtonPassResolver::new(Arc::new(
+            SystemCommandRunner::default(),
+        )));
         Arc::new(CompositeSecretResolver::new(
             pass_resolver,
             resolved.secrets_config.clone(),
@@ -731,7 +760,7 @@ fn cmd_sync(
         read_only: dry_run,
     };
 
-    let plan = build_plan(&ctx, &resolved, &ledger, &providers, only)?;
+    let plan = build_plan(&ctx, &resolved, &local_state, &providers, only)?;
     print_plan(&plan);
 
     let mutating = plan.mutating_count();
@@ -770,7 +799,7 @@ fn cmd_sync(
     let report = execute_plan(
         &ctx,
         &plan,
-        &mut ledger,
+        &mut local_state,
         &state_path,
         &providers,
         &SyncOptions {
@@ -828,7 +857,7 @@ fn cmd_diff(
 ) -> Result<()> {
     let local_vars = load_local_vars(&state_dir.join("local.toml"))?;
     let resolved = resolve_machine_from_repo(repo_dir, machine_id, None, &local_vars)?;
-    let ledger = StateLedger::load(&state_dir.join("state.json"))?;
+    let local_state = LocalState::load(&state_dir.join("state.json"))?;
     let providers = default_provider_registry(None, None);
     let ctx = ProviderContext {
         repo_dir,
@@ -844,7 +873,7 @@ fn cmd_diff(
         interactive: false,
         read_only: true,
     };
-    let plan = build_plan(&ctx, &resolved, &ledger, &providers, only)?;
+    let plan = build_plan(&ctx, &resolved, &local_state, &providers, only)?;
     print_plan(&plan);
     Ok(())
 }
@@ -1202,12 +1231,12 @@ fn cmd_doctor(
     }
 
     let state_path = state_dir.join("state.json");
-    match StateLedger::load(&state_path) {
-        Ok(ledger) => println!(
-            "state ledger: ok ({} tracked resource(s))",
-            ledger.resources.len()
+    match LocalState::load(&state_path) {
+        Ok(local_state) => println!(
+            "local state: ok ({} tracked resource(s))",
+            local_state.resources.len()
         ),
-        Err(err) => println!("state ledger: ERROR ({err})"),
+        Err(err) => println!("local state: ERROR ({err})"),
     }
 
     if repo_dir.exists() {
@@ -1305,4 +1334,79 @@ fn confirm_prompt(question: &str) -> Result<bool> {
     }
     let ans = line.trim().to_ascii_lowercase();
     Ok(ans == "y" || ans == "yes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_elevated_worker_flags_matching_elevation_client() {
+        let cli = Cli::try_parse_from([
+            "dmc",
+            "__elevated-worker",
+            "--endpoint",
+            "/tmp/worker.sock",
+            "--token-file",
+            "/tmp/token",
+            "--repo-dir",
+            "/home/alice/.dmc/repo",
+            "--home-dir",
+            "/home/alice",
+            "--state-dir",
+            "/home/alice/.local/share/dmc",
+            "--machine-id",
+            "laptop-linux",
+            "--aur-helper",
+            "paru",
+        ])
+        .expect("elevated-worker invocation must parse all client flags");
+        assert_eq!(cli.repo_dir, Some(PathBuf::from("/home/alice/.dmc/repo")));
+        assert_eq!(
+            cli.state_dir,
+            Some(PathBuf::from("/home/alice/.local/share/dmc"))
+        );
+        match cli.command {
+            Commands::ElevatedWorker {
+                endpoint,
+                token_file,
+                home_dir,
+                machine_id,
+                aur_helper,
+            } => {
+                assert_eq!(endpoint, "/tmp/worker.sock");
+                assert_eq!(token_file, PathBuf::from("/tmp/token"));
+                assert_eq!(home_dir, Some(PathBuf::from("/home/alice")));
+                assert_eq!(machine_id.as_deref(), Some("laptop-linux"));
+                assert_eq!(aur_helper, "paru");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_self_update_channel_flags_and_rejects_conflicts() {
+        let nightly = Cli::try_parse_from(["dmc", "self-update", "--nightly"]).unwrap();
+        assert!(matches!(
+            nightly.command,
+            Commands::SelfUpdate {
+                nightly: true,
+                stable: false,
+                ..
+            }
+        ));
+        let stable = Cli::try_parse_from(["dmc", "self-update", "--stable"]).unwrap();
+        assert!(matches!(
+            stable.command,
+            Commands::SelfUpdate {
+                nightly: false,
+                stable: true,
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["dmc", "self-update", "--nightly", "--stable"]).is_err());
+        assert!(
+            Cli::try_parse_from(["dmc", "self-update", "--nightly", "--version", "0.1.0"]).is_err()
+        );
+    }
 }

@@ -7,7 +7,7 @@ use dmc_core::provider::{
     ApplyOutcome, InspectState, PlannedAction, PlannedActionKind, Provider, ProviderContext,
     ProviderHealth,
 };
-use dmc_core::state::LedgerEntry;
+use dmc_core::state::LocalStateEntry;
 use dmc_core::{CoreError, Result};
 
 use super::bootstrap::{BootstrapPrompter, DefaultBootstrapPrompter, declined_bootstrap_error};
@@ -46,6 +46,7 @@ fn ensure_scoop(ctx: &ProviderContext<'_>, prompter: &dyn BootstrapPrompter) -> 
             message: format!("failed to bootstrap scoop: {}", out.stderr.trim()),
         });
     }
+    ctx.runner.refresh_path();
     Ok(())
 }
 
@@ -101,7 +102,7 @@ impl Provider for ScoopBucketProvider {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<InspectState> {
         if ctx.runner.which("scoop").is_none() {
             return Ok(InspectState::Absent);
@@ -111,7 +112,7 @@ impl Provider for ScoopBucketProvider {
             .runner
             .run(&CommandSpec::new("scoop", ["bucket", "list"]))?;
         if out.success() && list_contains_name(&out.stdout, &name) {
-            if ledger_entry.is_some() {
+            if local_state_entry.is_some() {
                 Ok(InspectState::PresentMatching {
                     content_hash: None,
                     metadata: BTreeMap::new(),
@@ -131,10 +132,10 @@ impl Provider for ScoopBucketProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> Result<PlannedAction> {
-        let (kind, reason) = match (observed, ledger_entry) {
+        let (kind, reason) = match (observed, local_state_entry) {
             (InspectState::Absent, Some(e)) if e.provenance == Provenance::Installed => (
                 PlannedActionKind::Reinstall,
                 "managed scoop bucket missing; re-adding",
@@ -164,7 +165,7 @@ impl Provider for ScoopBucketProvider {
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         _action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
         ensure_scoop(ctx, self.prompter.as_ref())?;
         let (name, url) = match resource {
@@ -189,10 +190,10 @@ impl Provider for ScoopBucketProvider {
                 message: format!("scoop bucket add failed: {}", out.stderr.trim()),
             });
         }
-        let provenance = ledger_entry
+        let provenance = local_state_entry
             .map(|e| e.provenance)
             .unwrap_or(Provenance::Installed);
-        let mut entry = LedgerEntry::new("scoop-bucket", &name, provenance);
+        let mut entry = LocalStateEntry::new("scoop-bucket", &name, provenance);
         if let Some(u) = url {
             entry
                 .metadata
@@ -205,7 +206,7 @@ impl Provider for ScoopBucketProvider {
         })
     }
 
-    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LedgerEntry) -> Result<ApplyOutcome> {
+    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LocalStateEntry) -> Result<ApplyOutcome> {
         let out = ctx
             .runner
             .run(&CommandSpec::new("scoop", ["bucket", "rm", &entry.id]))?;
@@ -269,7 +270,7 @@ impl Provider for ScoopProvider {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<InspectState> {
         if ctx.runner.which("scoop").is_none() {
             return Ok(InspectState::Absent);
@@ -277,7 +278,7 @@ impl Provider for ScoopProvider {
         let pkg = resource.resource_id().item_id().to_string();
         let out = ctx.runner.run(&CommandSpec::new("scoop", ["list"]))?;
         if out.success() && list_contains_name(&out.stdout, &pkg) {
-            if ledger_entry.is_some() {
+            if local_state_entry.is_some() {
                 Ok(InspectState::PresentMatching {
                     content_hash: None,
                     metadata: BTreeMap::new(),
@@ -297,10 +298,10 @@ impl Provider for ScoopProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> Result<PlannedAction> {
-        let (kind, reason) = match (observed, ledger_entry) {
+        let (kind, reason) = match (observed, local_state_entry) {
             (InspectState::Absent, Some(e)) if e.provenance == Provenance::Installed => (
                 PlannedActionKind::Reinstall,
                 "managed scoop package missing; reinstalling",
@@ -330,7 +331,7 @@ impl Provider for ScoopProvider {
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         _action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
         ensure_scoop(ctx, self.prompter.as_ref())?;
         let pkg = resource.resource_id().item_id().to_string();
@@ -344,17 +345,17 @@ impl Provider for ScoopProvider {
                 message: format!("scoop install failed: {}", out.stderr.trim()),
             });
         }
-        let provenance = ledger_entry
+        let provenance = local_state_entry
             .map(|e| e.provenance)
             .unwrap_or(Provenance::Installed);
         Ok(ApplyOutcome::Changed {
-            entry: Some(LedgerEntry::new("scoop", &pkg, provenance)),
+            entry: Some(LocalStateEntry::new("scoop", &pkg, provenance)),
             message: format!("installed scoop:{pkg}"),
             backup_path: None,
         })
     }
 
-    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LedgerEntry) -> Result<ApplyOutcome> {
+    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LocalStateEntry) -> Result<ApplyOutcome> {
         let out = ctx
             .runner
             .run(&CommandSpec::new("scoop", ["uninstall", &entry.id]))?;

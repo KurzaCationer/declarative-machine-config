@@ -5,7 +5,7 @@ use dmc_core::model::{DesiredResource, ExecutionPhase, Provenance};
 use dmc_core::provider::{
     ApplyOutcome, InspectState, PlannedAction, PlannedActionKind, Provider, ProviderContext,
 };
-use dmc_core::state::LedgerEntry;
+use dmc_core::state::LocalStateEntry;
 use dmc_core::{CoreError, Result};
 
 /// Tier-2 best-effort Homebrew (`brew`) Provider for macOS (unprivileged).
@@ -40,14 +40,14 @@ impl Provider for BrewProvider {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<InspectState> {
         let pkg = resource.resource_id().item_id().to_string();
         let out = ctx
             .runner
             .run(&CommandSpec::new("brew", ["list", "--versions", &pkg]))?;
         if out.success() && Self::versions_output_contains(&out.stdout, &pkg) {
-            if ledger_entry.is_some() {
+            if local_state_entry.is_some() {
                 Ok(InspectState::PresentMatching {
                     content_hash: None,
                     metadata: BTreeMap::new(),
@@ -67,10 +67,10 @@ impl Provider for BrewProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> Result<PlannedAction> {
-        let (kind, reason) = match (observed, ledger_entry) {
+        let (kind, reason) = match (observed, local_state_entry) {
             (InspectState::Absent, Some(e)) if e.provenance == Provenance::Installed => (
                 PlannedActionKind::Reinstall,
                 "managed brew package was removed; reinstalling",
@@ -100,7 +100,7 @@ impl Provider for BrewProvider {
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         _action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
         let pkg = resource.resource_id().item_id().to_string();
         let out = ctx
@@ -113,17 +113,17 @@ impl Provider for BrewProvider {
                 message: format!("brew install failed: {}", out.stderr.trim()),
             });
         }
-        let provenance = ledger_entry
+        let provenance = local_state_entry
             .map(|e| e.provenance)
             .unwrap_or(Provenance::Installed);
         Ok(ApplyOutcome::Changed {
-            entry: Some(LedgerEntry::new("brew", &pkg, provenance)),
+            entry: Some(LocalStateEntry::new("brew", &pkg, provenance)),
             message: format!("installed brew:{pkg}"),
             backup_path: None,
         })
     }
 
-    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LedgerEntry) -> Result<ApplyOutcome> {
+    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LocalStateEntry) -> Result<ApplyOutcome> {
         let out = ctx
             .runner
             .run(&CommandSpec::new("brew", ["uninstall", &entry.id]))?;

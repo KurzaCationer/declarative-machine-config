@@ -7,7 +7,7 @@ use dmc_core::provider::{
     ApplyOutcome, InspectState, PlannedAction, PlannedActionKind, Provider, ProviderContext,
     ProviderHealth,
 };
-use dmc_core::state::LedgerEntry;
+use dmc_core::state::LocalStateEntry;
 use dmc_core::{CoreError, Result};
 
 use super::bootstrap::{BootstrapPrompter, DefaultBootstrapPrompter, declined_bootstrap_error};
@@ -60,6 +60,7 @@ impl ChocoProvider {
                 message: format!("failed to bootstrap choco: {}", out.stderr.trim()),
             });
         }
+        ctx.runner.refresh_path();
         Ok(())
     }
 
@@ -86,7 +87,7 @@ impl Provider for ChocoProvider {
         action.is_mutating()
     }
 
-    fn prune_requires_elevation(&self, _entry: &LedgerEntry) -> bool {
+    fn prune_requires_elevation(&self, _entry: &LocalStateEntry) -> bool {
         true
     }
 
@@ -94,7 +95,7 @@ impl Provider for ChocoProvider {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<InspectState> {
         if ctx.runner.which("choco").is_none() {
             return Ok(InspectState::Absent);
@@ -105,7 +106,7 @@ impl Provider for ChocoProvider {
             ["list", "--exact", &pkg, "--limit-output"],
         ))?;
         if out.success() && Self::limit_output_contains(&out.stdout, &pkg) {
-            if ledger_entry.is_some() {
+            if local_state_entry.is_some() {
                 Ok(InspectState::PresentMatching {
                     content_hash: None,
                     metadata: BTreeMap::new(),
@@ -125,10 +126,10 @@ impl Provider for ChocoProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> Result<PlannedAction> {
-        let (kind, reason) = match (observed, ledger_entry) {
+        let (kind, reason) = match (observed, local_state_entry) {
             (InspectState::Absent, Some(e)) if e.provenance == Provenance::Installed => (
                 PlannedActionKind::Reinstall,
                 "managed choco package missing; reinstalling",
@@ -158,7 +159,7 @@ impl Provider for ChocoProvider {
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         _action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
         self.ensure_choco(ctx)?;
         let pkg = resource.resource_id().item_id().to_string();
@@ -176,17 +177,17 @@ impl Provider for ChocoProvider {
                 message: format!("choco install failed: {}", out.stderr.trim()),
             });
         }
-        let provenance = ledger_entry
+        let provenance = local_state_entry
             .map(|e| e.provenance)
             .unwrap_or(Provenance::Installed);
         Ok(ApplyOutcome::Changed {
-            entry: Some(LedgerEntry::new("choco", &pkg, provenance)),
+            entry: Some(LocalStateEntry::new("choco", &pkg, provenance)),
             message: format!("installed choco:{pkg}"),
             backup_path: None,
         })
     }
 
-    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LedgerEntry) -> Result<ApplyOutcome> {
+    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LocalStateEntry) -> Result<ApplyOutcome> {
         let mut args = vec!["uninstall", &entry.id];
         if ctx.yes || !ctx.interactive {
             args.push("-y");

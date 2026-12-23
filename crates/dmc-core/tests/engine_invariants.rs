@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use dmc_core::test_support::FakeCommandRunner;
 use dmc_core::{
     ApplyOutcome, CoreError, DesiredResource, ElevationSession, ExecutionPhase, InspectState,
-    LedgerEntry, MachineFacts, PlaceholderSecretResolver, PlannedAction, PlannedActionKind,
-    Provenance, Provider, ProviderContext, ResourceId, StateLedger, SyncHealth, SyncOptions,
+    LocalState, LocalStateEntry, MachineFacts, PlaceholderSecretResolver, PlannedAction,
+    PlannedActionKind, Provenance, Provider, ProviderContext, ResourceId, SyncHealth, SyncOptions,
     SyncStatus, ValidationOptions, ValidationSeverity, WorkerRequest, WorkerResponse, build_plan,
     combined_json_schema, execute_plan, resolve_machine_from_repo, validate_repo,
 };
@@ -49,7 +49,7 @@ impl Provider for FakeProvider {
         self.elevated
     }
 
-    fn prune_requires_elevation(&self, _entry: &LedgerEntry) -> bool {
+    fn prune_requires_elevation(&self, _entry: &LocalStateEntry) -> bool {
         self.elevated
     }
 
@@ -57,7 +57,7 @@ impl Provider for FakeProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> dmc_core::Result<InspectState> {
         let present = self
             .live
@@ -65,7 +65,7 @@ impl Provider for FakeProvider {
             .unwrap()
             .contains(resource.resource_id().item_id());
         if present {
-            if ledger_entry.is_some() {
+            if local_state_entry.is_some() {
                 Ok(InspectState::PresentMatching {
                     content_hash: None,
                     metadata: BTreeMap::new(),
@@ -85,10 +85,10 @@ impl Provider for FakeProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> dmc_core::Result<PlannedAction> {
-        let kind = match (observed, ledger_entry) {
+        let kind = match (observed, local_state_entry) {
             (InspectState::Absent, Some(e)) if e.provenance == Provenance::Installed => {
                 PlannedActionKind::Reinstall
             }
@@ -114,7 +114,7 @@ impl Provider for FakeProvider {
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         _action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> dmc_core::Result<ApplyOutcome> {
         let id = resource.resource_id().item_id().to_string();
         if self.fail_on.lock().unwrap().as_deref() == Some(id.as_str()) {
@@ -126,11 +126,11 @@ impl Provider for FakeProvider {
         }
         self.live.lock().unwrap().insert(id.clone());
         self.applied.lock().unwrap().push(id.clone());
-        let provenance = ledger_entry
+        let provenance = local_state_entry
             .map(|e| e.provenance)
             .unwrap_or(Provenance::Installed);
         Ok(ApplyOutcome::Changed {
-            entry: Some(LedgerEntry::new(self.id, id, provenance)),
+            entry: Some(LocalStateEntry::new(self.id, id, provenance)),
             message: "applied".to_string(),
             backup_path: None,
         })
@@ -139,7 +139,7 @@ impl Provider for FakeProvider {
     fn prune(
         &self,
         _ctx: &ProviderContext<'_>,
-        entry: &LedgerEntry,
+        entry: &LocalStateEntry,
     ) -> dmc_core::Result<ApplyOutcome> {
         self.live.lock().unwrap().remove(&entry.id);
         self.pruned.lock().unwrap().push(entry.id.clone());
@@ -160,7 +160,7 @@ impl ElevationSession for FakeElevationSession {
         match request {
             WorkerRequest::Apply {
                 resource,
-                ledger_entry,
+                local_state_entry,
                 ..
             } => {
                 self.requests
@@ -172,13 +172,13 @@ impl ElevationSession for FakeElevationSession {
                     .lock()
                     .unwrap()
                     .insert(resource.resource_id().item_id().to_string());
-                let prov = ledger_entry
+                let prov = local_state_entry
                     .as_ref()
                     .map(|e| e.provenance)
                     .unwrap_or(Provenance::Installed);
                 Ok(WorkerResponse::Completed {
                     outcome: Box::new(ApplyOutcome::Changed {
-                        entry: Some(LedgerEntry::new(
+                        entry: Some(LocalStateEntry::new(
                             resource.provider(),
                             resource.resource_id().item_id(),
                             prov,
@@ -188,13 +188,15 @@ impl ElevationSession for FakeElevationSession {
                     }),
                 })
             }
-            WorkerRequest::Prune { ledger_entry, .. } => {
+            WorkerRequest::Prune {
+                local_state_entry, ..
+            } => {
                 self.requests
                     .lock()
                     .unwrap()
-                    .push(format!("prune:{}", ledger_entry.resource_id()));
-                let p = &self.providers[&ledger_entry.provider];
-                p.live.lock().unwrap().remove(&ledger_entry.id);
+                    .push(format!("prune:{}", local_state_entry.resource_id()));
+                let p = &self.providers[&local_state_entry.provider];
+                p.live.lock().unwrap().remove(&local_state_entry.id);
                 Ok(WorkerResponse::Completed {
                     outcome: Box::new(ApplyOutcome::Pruned {
                         message: "elevated prune".to_string(),
@@ -425,17 +427,17 @@ fn provenance_orphan_pruning_reinstall_and_crash_recovery() {
         read_only: false,
     };
 
-    let mut ledger = StateLedger::default();
+    let mut local_state = LocalState::default();
     let opens = Arc::new(Mutex::new(0usize));
     let reqs = Arc::new(Mutex::new(Vec::new()));
     let shutdown = Arc::new(Mutex::new(false));
 
     // Sync 1: `git` recorded as pre-existing, `fd` and `ripgrep` installed via ONE elevated session.
-    let plan = build_plan(&ctx, &resolved, &ledger, &providers, None).unwrap();
+    let plan = build_plan(&ctx, &resolved, &local_state, &providers, None).unwrap();
     let report = execute_plan(
         &ctx,
         &plan,
-        &mut ledger,
+        &mut local_state,
         &state_path,
         &providers,
         &SyncOptions {
@@ -457,7 +459,7 @@ fn provenance_orphan_pruning_reinstall_and_crash_recovery() {
     assert_eq!(*opens.lock().unwrap(), 1);
     assert!(*shutdown.lock().unwrap());
 
-    let reloaded = StateLedger::load(&state_path).unwrap();
+    let reloaded = LocalState::load(&state_path).unwrap();
     assert_eq!(
         reloaded
             .get(&ResourceId::new("pacman", "git"))
@@ -539,13 +541,19 @@ fn provenance_orphan_pruning_reinstall_and_crash_recovery() {
         &BTreeMap::new(),
     )
     .unwrap();
-    let mut crash_ledger = StateLedger::default();
-    let crash_plan =
-        build_plan(&ctx, &resolved_crash, &crash_ledger, &scoop_providers, None).unwrap();
+    let mut crash_local_state = LocalState::default();
+    let crash_plan = build_plan(
+        &ctx,
+        &resolved_crash,
+        &crash_local_state,
+        &scoop_providers,
+        None,
+    )
+    .unwrap();
     let crash_report = execute_plan(
         &ctx,
         &crash_plan,
-        &mut crash_ledger,
+        &mut crash_local_state,
         &state_crash,
         &scoop_providers,
         &SyncOptions {
@@ -556,7 +564,7 @@ fn provenance_orphan_pruning_reinstall_and_crash_recovery() {
     )
     .unwrap();
     assert!(crash_report.aborted);
-    let after_crash = StateLedger::load(&state_crash).unwrap();
+    let after_crash = LocalState::load(&state_crash).unwrap();
     assert!(after_crash.get(&ResourceId::new("scoop", "a")).is_some());
     assert!(after_crash.get(&ResourceId::new("scoop", "b")).is_none());
 }

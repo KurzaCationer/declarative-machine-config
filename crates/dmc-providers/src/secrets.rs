@@ -17,7 +17,7 @@ use dmc_core::{
 ///
 /// Security invariants:
 /// - Never logs or includes plaintext secrets in error messages.
-/// - Never persists resolved secrets to disk or the State Ledger.
+/// - Never persists resolved secrets to disk or the Local State.
 /// - Caches resolved `pass://` URIs in memory only for the lifetime of this instance (one Sync).
 pub struct ProtonPassResolver {
     runner: Arc<dyn CommandRunner>,

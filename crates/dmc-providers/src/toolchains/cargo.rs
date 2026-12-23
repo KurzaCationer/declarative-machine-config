@@ -3,7 +3,7 @@ use dmc_core::model::{DesiredResource, ExecutionPhase, Provenance};
 use dmc_core::provider::{
     ApplyOutcome, InspectState, PlannedAction, PlannedActionKind, Provider, ProviderContext,
 };
-use dmc_core::state::LedgerEntry;
+use dmc_core::state::LocalStateEntry;
 use dmc_core::{CoreError, Result};
 
 use super::{plan_toolchain_action, present_state, split_name_version};
@@ -52,7 +52,7 @@ impl Provider for CargoProvider {
         &self,
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<InspectState> {
         if ctx.runner.which("cargo").is_none() {
             return Ok(InspectState::Absent);
@@ -62,7 +62,7 @@ impl Provider for CargoProvider {
             .runner
             .run(&CommandSpec::new("cargo", ["install", "--list"]))?;
         if out.success() && cargo_list_has(&out.stdout, &spec) {
-            Ok(present_state(ledger_entry))
+            Ok(present_state(local_state_entry))
         } else {
             Ok(InspectState::Absent)
         }
@@ -72,13 +72,13 @@ impl Provider for CargoProvider {
         &self,
         _ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
         observed: &InspectState,
     ) -> Result<PlannedAction> {
         Ok(plan_toolchain_action(
             "cargo",
             resource,
-            ledger_entry,
+            local_state_entry,
             observed,
             "install",
         ))
@@ -89,7 +89,7 @@ impl Provider for CargoProvider {
         ctx: &ProviderContext<'_>,
         resource: &DesiredResource,
         _action: &PlannedAction,
-        ledger_entry: Option<&LedgerEntry>,
+        local_state_entry: Option<&LocalStateEntry>,
     ) -> Result<ApplyOutcome> {
         let spec = resource.resource_id().item_id().to_string();
         let (name, ver) = split_name_version(&spec);
@@ -106,17 +106,17 @@ impl Provider for CargoProvider {
                 message: format!("cargo install failed: {}", out.stderr.trim()),
             });
         }
-        let provenance = ledger_entry
+        let provenance = local_state_entry
             .map(|e| e.provenance)
             .unwrap_or(Provenance::Installed);
         Ok(ApplyOutcome::Changed {
-            entry: Some(LedgerEntry::new("cargo", &spec, provenance)),
+            entry: Some(LocalStateEntry::new("cargo", &spec, provenance)),
             message: format!("installed cargo:{spec}"),
             backup_path: None,
         })
     }
 
-    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LedgerEntry) -> Result<ApplyOutcome> {
+    fn prune(&self, ctx: &ProviderContext<'_>, entry: &LocalStateEntry) -> Result<ApplyOutcome> {
         let (name, _) = split_name_version(&entry.id);
         let out = ctx
             .runner
