@@ -3,6 +3,7 @@ mod capture_cmd;
 mod git_ops;
 mod monitor;
 mod paths;
+mod self_update;
 
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -135,6 +136,24 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Download, checksum-verify, and atomically update dmc from GitHub Releases.
+    SelfUpdate {
+        /// GitHub repository hosting releases (`owner/repo`).
+        #[arg(long, default_value = self_update::DEFAULT_RELEASE_REPO)]
+        repo: String,
+        /// Target release version or tag (defaults to latest).
+        #[arg(long)]
+        version: Option<String>,
+        /// Check whether an update is available without downloading.
+        #[arg(long)]
+        check: bool,
+        /// Override download base URL holding the binary asset and SHA256SUMS.txt.
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Override destination binary path (hidden, used for testing).
+        #[arg(long, hide = true)]
+        target_exe: Option<PathBuf>,
+    },
     /// Hidden internal self-worker used for single-prompt batched elevation.
     #[command(name = "__elevated-worker", hide = true)]
     ElevatedWorker {
@@ -236,6 +255,40 @@ fn run() -> Result<()> {
                 .status()
                 .context("failed to execute git")?;
             std::process::exit(status.code().unwrap_or(1));
+        }
+        Commands::SelfUpdate {
+            repo,
+            version,
+            check,
+            base_url,
+            target_exe,
+        } => {
+            let exe = match target_exe {
+                Some(p) => p,
+                None => std::env::current_exe().context("failed to locate current dmc binary")?,
+            };
+            let opts = self_update::UpdateOptions {
+                release_repo: repo,
+                requested_version: version,
+                base_url,
+                current_version: env!("CARGO_PKG_VERSION").to_string(),
+                target_exe: exe,
+                check_only: check,
+                os: std::env::consts::OS.to_string(),
+                arch: std::env::consts::ARCH.to_string(),
+            };
+            match self_update::perform_self_update(&opts, &self_update::UreqReleaseFetcher)? {
+                self_update::UpdateOutcome::AlreadyUpToDate { version } => {
+                    println!("dmc {version} is already up to date.");
+                }
+                self_update::UpdateOutcome::UpdateAvailable { current, target } => {
+                    println!("update available: {current} -> {target}");
+                }
+                self_update::UpdateOutcome::Updated { from, to } => {
+                    println!("updated dmc: {from} -> {to}");
+                }
+            }
+            Ok(())
         }
         Commands::Validate { strict, json } => {
             let local_vars = load_local_vars(&state_dir.join("local.toml")).unwrap_or_default();
