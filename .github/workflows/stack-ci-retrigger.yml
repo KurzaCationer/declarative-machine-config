@@ -1,0 +1,113 @@
+# OPTIONAL Companion Workflow: Zero-Click Stack CI Retrigger
+#
+# Purpose:
+#   Safely triggers a rerun of CI workflows when:
+#     1. A PR's base branch changes (e.g., parent PR merged and GitHub retargeted
+#        this PR onto `main` before the author ran `gh stack sync`), OR
+#     2. The manual override label (`run-ci`) is added to a mid-stack PR.
+#
+# Why this is a SEPARATE workflow file:
+#   Keeping `edited` and `labeled` out of `ci.yml` eliminates the GitHub Actions
+#   loophole where editing a PR description or adding an unrelated label creates
+#   a skipped check run on the same SHA and turns a failed required check green.
+#
+# Setup (optional):
+#   Because GitHub's default `GITHUB_TOKEN` blocks recursive workflow triggers,
+#   zero-click reruns require a repository or organization secret named
+#   `STACK_CI_RERUN_TOKEN` (a Fine-Grained PAT or GitHub App token with
+#   `Actions: Read and write` and `Pull requests: Read` on target repos).
+#
+#   If you do NOT want to manage a secret:
+#     - Delete this file (or leave it without the secret — it will no-op safely).
+#     - After squash-merging PR #1, running `gh stack sync` pushes a rebase
+#       (`synchronize`) to PR #2, automatically triggering `ci.yml`.
+#     - To force CI on a mid-stack PR manually, add the `run-ci` label and click
+#       "Re-run all jobs" on the skipped `CI` workflow run.
+
+name: Stack CI Retrigger
+
+on:
+  pull_request:
+    types: [edited, labeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  retrigger:
+    name: Retrigger Gated CI
+    # Boot a runner ONLY when base branch changed or the exact force-run label was added.
+    if: >-
+      (github.event.action == 'edited' && github.event.changes.base != null) ||
+      (github.event.action == 'labeled' && github.event.label.name == 'run-ci')
+    runs-on: ubuntu-latest
+    env:
+      # Comma-separated list of workflow filenames to re-run when triggered.
+      TARGET_WORKFLOWS: "ci.yml"
+      HAS_RERUN_TOKEN: ${{ secrets.STACK_CI_RERUN_TOKEN != '' }}
+    steps:
+      - name: Skip gracefully when STACK_CI_RERUN_TOKEN is not configured
+        if: ${{ env.HAS_RERUN_TOKEN != 'true' }}
+        run: |
+          echo "::notice::STACK_CI_RERUN_TOKEN secret is not set. Skipping automatic rerun. Either configure a Fine-Grained PAT (Actions: read/write) as STACK_CI_RERUN_TOKEN, run 'gh stack sync', or click 'Re-run all jobs' in the CI workflow."
+
+      - name: Rerun latest CI workflow runs for PR head SHA
+        if: ${{ env.HAS_RERUN_TOKEN == 'true' }}
+        uses: actions/github-script@v9
+        with:
+          github-token: ${{ secrets.STACK_CI_RERUN_TOKEN }}
+          script: |
+            const { owner, repo } = context.repo;
+            const pr = context.payload.pull_request;
+            const headSha = pr.head.sha;
+            const workflows = (process.env.TARGET_WORKFLOWS || 'ci.yml')
+              .split(',')
+              .map((w) => w.trim())
+              .filter(Boolean);
+
+            const triggerReason =
+              context.payload.action === 'edited'
+                ? `base branch changed (${context.payload.changes?.base?.ref?.from || '?'} -> ${pr.base.ref})`
+                : `label '${context.payload.label?.name}' added`;
+
+            core.info(`PR #${pr.number} (${headSha}): ${triggerReason}`);
+
+            for (const workflowId of workflows) {
+              const { data } = await github.rest.actions.listWorkflowRuns({
+                owner,
+                repo,
+                workflow_id: workflowId,
+                event: 'pull_request',
+                head_sha: headSha,
+                per_page: 10,
+              });
+
+              const matchingRun = data.workflow_runs.find(
+                (run) =>
+                  Array.isArray(run.pull_requests) &&
+                  (run.pull_requests.length === 0 ||
+                    run.pull_requests.some((p) => p.number === pr.number))
+              );
+
+              if (!matchingRun) {
+                core.info(`[${workflowId}] No prior pull_request run found for SHA ${headSha}; skipping.`);
+                continue;
+              }
+
+              if (matchingRun.status !== 'completed') {
+                core.info(
+                  `[${workflowId}] Run #${matchingRun.id} is already '${matchingRun.status}'; not re-running.`
+                );
+                continue;
+              }
+
+              core.info(
+                `[${workflowId}] Re-running completed run #${matchingRun.id} (previous conclusion: ${matchingRun.conclusion}).`
+              );
+              await github.rest.actions.reRunWorkflow({
+                owner,
+                repo,
+                run_id: matchingRun.id,
+              });
+            }

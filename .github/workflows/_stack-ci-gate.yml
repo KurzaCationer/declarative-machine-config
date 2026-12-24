@@ -1,0 +1,319 @@
+# Reusable Stack-Aware CI Gate for GitHub Native Stacked PRs (`gh stack`)
+#
+# Purpose:
+#   Replaces Graphite's paid CI Optimizations ($40/seat Team plan) for $0 on
+#   private organization repos at any team size. Runs CI on the bottom N PRs
+#   and (optionally) top PR of each native GitHub stack, skipping middle PRs.
+#
+# Key Properties:
+#   - Zero third-party Action dependencies (official actions/github-script only)
+#   - Zero checkout overhead (~3s runtime)
+#   - 0s wait for standalone PRs, bottom PRs, and already-linked middle PRs
+#   - Handles `gh stack submit` linking race condition on `opened`/`reopened`
+#   - Fail-open on API errors and fail-safe on non-`gh-stack` PRs
+#
+# Invariants (DO NOT BREAK):
+#   - Callers MUST use `if: ${{ !cancelled() && needs.stack-gate.outputs.should-run != 'false' }}`
+#     so any unexpected failure fails OPEN (runs CI rather than silently skipping).
+#   - Callers MUST NOT trigger primary CI workflows on `edited` or `labeled` directly
+#     (see AGENTS.md and stack-ci-retrigger.yml for the required-check loophole).
+
+name: Stack CI Gate (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      bottom-n:
+        description: "Number of PRs at the bottom of a stack that always run CI (1 = bottom PR only)."
+        type: number
+        required: false
+        default: 1
+      run-top:
+        description: "Whether the top PR of a stack (full integrated diff) also runs CI."
+        type: boolean
+        required: false
+        default: true
+      force-run-label:
+        description: "PR label that forces CI to run on a mid-stack PR. Set to empty string to disable."
+        type: string
+        required: false
+        default: "run-ci"
+      settle-wait-seconds:
+        description: "Max seconds to poll on opened/reopened PRs targeting a non-default branch while `gh stack submit` links stack metadata. Set to 0 to disable."
+        type: number
+        required: false
+        default: 25
+      default-branch:
+        description: "Repository default branch name. Leave empty to auto-detect from repository metadata."
+        type: string
+        required: false
+        default: ""
+    outputs:
+      should-run:
+        description: "'true' if CI jobs should execute; 'false' if mid-stack PR should skip."
+        value: ${{ jobs.evaluate.outputs.should-run }}
+      reason:
+        description: "Human- and machine-readable reason for the gate decision."
+        value: ${{ jobs.evaluate.outputs.reason }}
+      stack-position:
+        description: "1-based PR position within the stack, or empty if not in a stack."
+        value: ${{ jobs.evaluate.outputs.stack-position }}
+      stack-size:
+        description: "Total PRs in the stack, or empty if not in a stack."
+        value: ${{ jobs.evaluate.outputs.stack-size }}
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  evaluate:
+    name: Stack CI Gate
+    runs-on: ubuntu-latest
+    outputs:
+      should-run: ${{ steps.gate.outputs.should-run }}
+      reason: ${{ steps.gate.outputs.reason }}
+      stack-position: ${{ steps.gate.outputs.stack-position }}
+      stack-size: ${{ steps.gate.outputs.stack-size }}
+    steps:
+      - name: Evaluate stack position
+        id: gate
+        continue-on-error: true
+        uses: actions/github-script@v9
+        env:
+          INPUT_BOTTOM_N: ${{ inputs.bottom-n }}
+          INPUT_RUN_TOP: ${{ inputs.run-top }}
+          INPUT_FORCE_RUN_LABEL: ${{ inputs.force-run-label }}
+          INPUT_SETTLE_WAIT_SECONDS: ${{ inputs.settle-wait-seconds }}
+          INPUT_DEFAULT_BRANCH: ${{ inputs.default-branch }}
+        with:
+          script: |
+            const bottomN = Math.max(0, Number.parseInt(process.env.INPUT_BOTTOM_N || '1', 10) || 0);
+            const runTop = String(process.env.INPUT_RUN_TOP ?? 'true').toLowerCase() === 'true';
+            const forceRunLabel = (process.env.INPUT_FORCE_RUN_LABEL || '').trim();
+            const settleWaitSeconds = Math.max(0, Number.parseInt(process.env.INPUT_SETTLE_WAIT_SECONDS || '25', 10) || 0);
+            const configuredDefaultBranch = (process.env.INPUT_DEFAULT_BRANCH || '').trim();
+
+            const emit = async ({ shouldRun, reason, position = '', size = '', prNumber = null }) => {
+              const runFlag = shouldRun ? 'true' : 'false';
+              core.setOutput('should-run', runFlag);
+              core.setOutput('reason', reason);
+              core.setOutput('stack-position', position === '' ? '' : String(position));
+              core.setOutput('stack-size', size === '' ? '' : String(size));
+              core.info(`Stack CI Gate => should-run=${runFlag} | reason=${reason} | position=${position || 'n/a'} | size=${size || 'n/a'}`);
+
+              try {
+                const rows = [
+                  ['Decision', shouldRun ? 'RUN CI' : 'SKIP CI (mid-stack)'],
+                  ['Reason', `\`${reason}\``],
+                  ['PR', prNumber ? `#${prNumber}` : 'n/a'],
+                  ['Stack Position', position && size ? `${position} / ${size}` : 'not in a stack'],
+                  ['Policy', `bottom-n=${bottomN}, run-top=${runTop}`],
+                ];
+                if (!shouldRun && forceRunLabel) {
+                  rows.push(['Manual Override', `Add label \`${forceRunLabel}\` (and re-run CI if retrigger workflow is not configured)`]);
+                }
+                await core.summary
+                  .addHeading('Stack CI Gate', 3)
+                  .addTable([
+                    [{ data: 'Field', header: true }, { data: 'Value', header: true }],
+                    ...rows,
+                  ])
+                  .write();
+              } catch (summaryErr) {
+                core.debug(`Skipping job summary write: ${summaryErr?.message || summaryErr}`);
+              }
+            };
+
+            const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+            const extractStack = (pr, payloadPr) => {
+              if (pr?.stack && typeof pr.stack.position === 'number' && typeof pr.stack.size === 'number') {
+                return pr.stack;
+              }
+              // Fallback to webhook payload only if the PR's base branch has not changed since the event fired.
+              if (
+                payloadPr?.stack &&
+                typeof payloadPr.stack.position === 'number' &&
+                typeof payloadPr.stack.size === 'number' &&
+                pr?.base?.ref === payloadPr?.base?.ref
+              ) {
+                return payloadPr.stack;
+              }
+              return null;
+            };
+
+            const isMiddleStack = (stack) => {
+              if (!stack) return false;
+              const isBottom = stack.position <= bottomN;
+              const isTop = runTop && stack.position === stack.size;
+              return !isBottom && !isTop;
+            };
+
+            try {
+              // 1. Always run on non-PR events (push to main, workflow_dispatch, merge_group, schedule, etc.).
+              if (context.eventName !== 'pull_request') {
+                await emit({ shouldRun: true, reason: `non-pr-event:${context.eventName}` });
+                return;
+              }
+
+              const payloadPr = context.payload.pull_request;
+              const prNumber = payloadPr?.number;
+              if (!prNumber) {
+                await emit({ shouldRun: true, reason: 'missing-pr-number-fail-open' });
+                return;
+              }
+
+              const defaultBranch =
+                configuredDefaultBranch ||
+                context.payload.repository?.default_branch ||
+                'main';
+              const action = context.payload.action || '';
+              const { owner, repo } = context.repo;
+
+              const fetchPr = async () => {
+                const { data } = await github.rest.pulls.get({
+                  owner,
+                  repo,
+                  pull_number: prNumber,
+                });
+                return data;
+              };
+
+              // 2. Fetch live PR state (essential so manual "Re-run all jobs" sees freshly added labels and updated stack state).
+              let pr = await fetchPr();
+
+              const hasForceLabel = (prData) =>
+                Boolean(forceRunLabel) &&
+                Array.isArray(prData?.labels) &&
+                prData.labels.some((label) => label?.name === forceRunLabel);
+
+              if (hasForceLabel(pr)) {
+                const stack = extractStack(pr, payloadPr);
+                await emit({
+                  shouldRun: true,
+                  reason: `force-run-label:${forceRunLabel}`,
+                  position: stack?.position ?? '',
+                  size: stack?.size ?? '',
+                  prNumber,
+                });
+                return;
+              }
+
+              // 3. Zero-latency fast path for standalone PRs and bottom-of-stack PRs targeting the default branch.
+              if (pr.base?.ref === defaultBranch && bottomN >= 1) {
+                const stack = extractStack(pr, payloadPr);
+                await emit({
+                  shouldRun: true,
+                  reason: stack ? `bottom-of-stack (${stack.position}/${stack.size})` : 'targets-default-branch',
+                  position: stack?.position ?? '',
+                  size: stack?.size ?? '',
+                  prNumber,
+                });
+                return;
+              }
+
+              // 4. Settle poll for `gh stack submit` linking race on opened/reopened PRs targeting a non-default branch.
+              //    `gh stack submit` opens PRs sequentially before linking them into a stack object; polling catches
+              //    both `stack === null` and transient `position === size` while upstack layers are still being attached.
+              let stack = extractStack(pr, payloadPr);
+              const needsSettle =
+                settleWaitSeconds > 0 &&
+                (action === 'opened' || action === 'reopened') &&
+                pr.base?.ref !== defaultBranch &&
+                !isMiddleStack(stack);
+
+              if (needsSettle) {
+                const pollIntervalMs = 5000;
+                const deadline = Date.now() + settleWaitSeconds * 1000;
+                core.info(
+                  `PR #${prNumber} targets non-default branch '${pr.base?.ref}' on '${action}'. ` +
+                  `Polling up to ${settleWaitSeconds}s for stack metadata to settle...`
+                );
+
+                while (Date.now() < deadline) {
+                  const remainingMs = deadline - Date.now();
+                  await sleep(Math.min(pollIntervalMs, Math.max(0, remainingMs)));
+                  pr = await fetchPr();
+
+                  if (hasForceLabel(pr)) {
+                    stack = extractStack(pr, payloadPr);
+                    await emit({
+                      shouldRun: true,
+                      reason: `force-run-label:${forceRunLabel}`,
+                      position: stack?.position ?? '',
+                      size: stack?.size ?? '',
+                      prNumber,
+                    });
+                    return;
+                  }
+
+                  if (pr.base?.ref === defaultBranch && bottomN >= 1) {
+                    stack = extractStack(pr, payloadPr);
+                    await emit({
+                      shouldRun: true,
+                      reason: stack ? `bottom-of-stack (${stack.position}/${stack.size})` : 'targets-default-branch',
+                      position: stack?.position ?? '',
+                      size: stack?.size ?? '',
+                      prNumber,
+                    });
+                    return;
+                  }
+
+                  stack = extractStack(pr, payloadPr);
+                  if (isMiddleStack(stack)) {
+                    core.info(`Confirmed mid-stack (${stack.position}/${stack.size}); exiting settle poll early.`);
+                    break;
+                  }
+                }
+              }
+
+              // 5. Fail-safe: non-stack / ad-hoc manual stacked PRs always run CI normally.
+              if (!stack) {
+                await emit({
+                  shouldRun: true,
+                  reason: 'not-in-stack',
+                  prNumber,
+                });
+                return;
+              }
+
+              const { position, size } = stack;
+              if (position <= bottomN) {
+                await emit({
+                  shouldRun: true,
+                  reason: `bottom-of-stack (${position}/${size})`,
+                  position,
+                  size,
+                  prNumber,
+                });
+                return;
+              }
+
+              if (runTop && position === size) {
+                await emit({
+                  shouldRun: true,
+                  reason: `top-of-stack (${position}/${size})`,
+                  position,
+                  size,
+                  prNumber,
+                });
+                return;
+              }
+
+              await emit({
+                shouldRun: false,
+                reason: `mid-stack-skipped (${position}/${size})`,
+                position,
+                size,
+                prNumber,
+              });
+            } catch (error) {
+              // Fail open: never silently skip CI on transient GitHub API errors.
+              core.warning(`Stack CI Gate failed open due to error: ${error?.message || error}`);
+              await emit({
+                shouldRun: true,
+                reason: 'api-error-fail-open',
+                prNumber: context.payload.pull_request?.number ?? null,
+              });
+            }
