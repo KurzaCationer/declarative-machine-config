@@ -1,7 +1,7 @@
 # OPTIONAL Companion Workflow: Zero-Click Stack CI Retrigger
 #
 # Purpose:
-#   Safely triggers a rerun of CI when:
+#   Safely triggers a rerun of CI workflows when:
 #     1. A PR's base branch changes (e.g., parent PR merged and GitHub retargeted
 #        this PR onto `main` before the author ran `gh stack sync`), OR
 #     2. The manual override label (`run-ci`) is added to a mid-stack PR.
@@ -15,8 +15,14 @@
 #   Because GitHub's default `GITHUB_TOKEN` blocks recursive workflow triggers,
 #   zero-click reruns require a repository or organization secret named
 #   `STACK_CI_RERUN_TOKEN` (a Fine-Grained PAT or GitHub App token with
-#   `Actions: Read and write` and `Pull requests: Read`).
-#   Without the secret, this workflow safely no-ops.
+#   `Actions: Read and write` and `Pull requests: Read` on target repos).
+#
+#   If you do NOT want to manage a secret:
+#     - Delete this file (or leave it without the secret — it will no-op safely).
+#     - After squash-merging PR #1, running `gh stack sync` pushes a rebase
+#       (`synchronize`) to PR #2, automatically triggering `ci.yml`.
+#     - To force CI on a mid-stack PR manually, add the `run-ci` label and click
+#       "Re-run all jobs" on the skipped `CI` workflow run.
 
 name: Stack CI Retrigger
 
@@ -31,11 +37,13 @@ permissions:
 jobs:
   retrigger:
     name: Retrigger Gated CI
+    # Boot a runner ONLY when base branch changed or the exact force-run label was added.
     if: >-
       (github.event.action == 'edited' && github.event.changes.base != null) ||
       (github.event.action == 'labeled' && github.event.label.name == 'run-ci')
     runs-on: ubuntu-latest
     env:
+      # Comma-separated list of workflow filenames to re-run when triggered.
       TARGET_WORKFLOWS: "ci.yml"
       HAS_RERUN_TOKEN: ${{ secrets.STACK_CI_RERUN_TOKEN != '' }}
     steps:
