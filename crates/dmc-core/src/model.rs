@@ -102,6 +102,30 @@ impl PackageProviderKind {
             Self::Brew => 60,
         }
     }
+
+    /// Whether this inherently OS/distro-bound package Provider applies on `facts`.
+    pub fn is_supported_on(self, facts: &MachineFacts) -> bool {
+        match self {
+            Self::Pacman | Self::Aur => facts.is_arch_family(),
+            Self::Apt => facts.is_debian_family(),
+            Self::Dnf => facts.is_fedora_family(),
+            Self::Flatpak => facts.os == "linux",
+            Self::Winget | Self::Scoop | Self::Choco => facts.os == "windows",
+            Self::Brew => facts.os == "macos",
+        }
+    }
+
+    /// Human-readable platform requirement label for validation diagnostics.
+    pub fn platform_requirement_label(self) -> &'static str {
+        match self {
+            Self::Pacman | Self::Aur => "Arch-family Linux",
+            Self::Apt => "Debian-family Linux",
+            Self::Dnf => "Fedora/RHEL-family Linux",
+            Self::Flatpak => "Linux",
+            Self::Winget | Self::Scoop | Self::Choco => "Windows",
+            Self::Brew => "macOS",
+        }
+    }
 }
 
 impl fmt::Display for PackageProviderKind {
@@ -218,7 +242,7 @@ impl fmt::Display for ResourceId {
 /// Origin manifest where a Resource was declared (used for conflict messages and `--only`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResourceOrigin {
-    Profile(String),
+    Feature(String),
     Machine(String),
 }
 
@@ -227,9 +251,9 @@ impl ResourceOrigin {
         matches!(self, Self::Machine(_))
     }
 
-    pub fn profile_name(&self) -> Option<&str> {
+    pub fn feature_name(&self) -> Option<&str> {
         match self {
-            Self::Profile(name) => Some(name),
+            Self::Feature(name) => Some(name),
             Self::Machine(_) => None,
         }
     }
@@ -238,7 +262,7 @@ impl ResourceOrigin {
 impl fmt::Display for ResourceOrigin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Profile(p) => write!(f, "profile '{p}'"),
+            Self::Feature(feat) => write!(f, "feature '{feat}'"),
             Self::Machine(m) => write!(f, "machine '{m}'"),
         }
     }
@@ -255,12 +279,12 @@ pub struct MachineFacts {
     pub hostname: String,
     pub username: String,
     pub machine_id: String,
-    pub profiles: Vec<String>,
+    pub features: Vec<String>,
 }
 
 impl MachineFacts {
-    /// Detect live host facts, using `machine_id` and `profiles` from config/selection.
-    pub fn detect(machine_id: impl Into<String>, profiles: Vec<String>) -> Self {
+    /// Detect live host facts, using `machine_id` and `features` from config/selection.
+    pub fn detect(machine_id: impl Into<String>, features: Vec<String>) -> Self {
         let os = normalize_os(std::env::consts::OS);
         let arch = std::env::consts::ARCH.to_string();
         let (distro, distro_like) = detect_distro_and_like(&os);
@@ -284,7 +308,7 @@ impl MachineFacts {
             hostname,
             username,
             machine_id: machine_id.into(),
-            profiles,
+            features,
         }
     }
 
@@ -294,25 +318,53 @@ impl MachineFacts {
         declared_os: Option<&str>,
         declared_distro: Option<&str>,
         declared_arch: Option<&str>,
-        profiles: Vec<String>,
+        features: Vec<String>,
+    ) -> Self {
+        Self::for_validation_with_distro_like(
+            machine_id,
+            declared_os,
+            declared_distro,
+            &[],
+            declared_arch,
+            features,
+        )
+    }
+
+    /// Construct synthetic facts using explicit `distro_like` tokens from a Machine manifest.
+    pub fn for_validation_with_distro_like(
+        machine_id: &str,
+        declared_os: Option<&str>,
+        declared_distro: Option<&str>,
+        declared_distro_like: &[String],
+        declared_arch: Option<&str>,
+        features: Vec<String>,
     ) -> Self {
         let os = declared_os
             .map(normalize_os)
             .unwrap_or_else(|| normalize_os(std::env::consts::OS));
         let distro = declared_distro
-            .map(|d| d.to_ascii_lowercase())
+            .map(|d| d.trim().to_ascii_lowercase())
+            .filter(|d| !d.is_empty())
             .unwrap_or_else(|| match os.as_str() {
                 "linux" => "arch".to_string(),
                 "windows" => "windows11".to_string(),
                 "macos" => "macos".to_string(),
                 _ => "unknown".to_string(),
             });
-        let distro_like = known_distro_like(&distro)
+        let mut distro_like: Vec<String> = declared_distro_like
             .iter()
-            .map(|s| (*s).to_string())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
             .collect();
+        for fallback in known_distro_like(&distro) {
+            let tok = (*fallback).to_string();
+            if !distro_like.contains(&tok) {
+                distro_like.push(tok);
+            }
+        }
         let arch = declared_arch
-            .map(str::to_string)
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
             .unwrap_or_else(|| std::env::consts::ARCH.to_string());
         Self {
             os,
@@ -322,8 +374,55 @@ impl MachineFacts {
             hostname: machine_id.to_string(),
             username: "user".to_string(),
             machine_id: machine_id.to_string(),
-            profiles,
+            features,
         }
+    }
+
+    pub fn matches_distro(&self, target: &str) -> bool {
+        self.distro.eq_ignore_ascii_case(target)
+            || self
+                .distro_like
+                .iter()
+                .any(|like| like.eq_ignore_ascii_case(target))
+    }
+
+    pub fn is_arch_family(&self) -> bool {
+        self.os == "linux" && self.matches_distro("arch")
+    }
+
+    pub fn is_debian_family(&self) -> bool {
+        self.os == "linux" && self.matches_distro("debian")
+    }
+
+    pub fn is_fedora_family(&self) -> bool {
+        self.os == "linux" && (self.matches_distro("fedora") || self.matches_distro("rhel"))
+    }
+
+    /// Return all distro family tokens (`distro` + `distro_like` + known parent families), lowercased.
+    pub fn distro_family_tokens(&self) -> Vec<String> {
+        distro_family_tokens(&self.distro, &self.distro_like)
+    }
+
+    /// Whether a Machine manifest targeting `(machine_os, machine_distro, machine_distro_like)`
+    /// is compatible with this host's OS and distro family.
+    pub fn is_compatible_with_machine(
+        &self,
+        machine_os: &str,
+        machine_distro: &str,
+        machine_distro_like: &[String],
+    ) -> bool {
+        let target_os = normalize_os(machine_os);
+        if target_os != self.os {
+            return false;
+        }
+        if self.os != "linux" {
+            return true;
+        }
+        let host_tokens = self.distro_family_tokens();
+        let target_tokens = distro_family_tokens(machine_distro, machine_distro_like);
+        host_tokens
+            .iter()
+            .any(|h| target_tokens.iter().any(|t| h == t))
     }
 
     pub fn to_vars_map(&self) -> std::collections::BTreeMap<String, toml::Value> {
@@ -354,9 +453,9 @@ impl MachineFacts {
             toml::Value::String(self.machine_id.clone()),
         );
         map.insert(
-            "profiles".into(),
+            "features".into(),
             toml::Value::Array(
-                self.profiles
+                self.features
                     .iter()
                     .cloned()
                     .map(toml::Value::String)
@@ -365,6 +464,27 @@ impl MachineFacts {
         );
         map
     }
+}
+
+pub fn distro_family_tokens(distro: &str, distro_like: &[String]) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let d = distro.trim().to_ascii_lowercase();
+    if !d.is_empty() {
+        tokens.push(d.clone());
+    }
+    for like in distro_like {
+        let l = like.trim().to_ascii_lowercase();
+        if !l.is_empty() && !tokens.contains(&l) {
+            tokens.push(l);
+        }
+    }
+    for fallback in known_distro_like(&d) {
+        let tok = (*fallback).to_string();
+        if !tokens.contains(&tok) {
+            tokens.push(tok);
+        }
+    }
+    tokens
 }
 
 pub fn normalize_os(raw: &str) -> String {
@@ -545,7 +665,7 @@ pub fn validate_relative_source_path(raw: &str) -> Result<String> {
     {
         return Err(CoreError::InvalidPath {
             path: raw.to_string(),
-            reason: "source path must be relative to profile files/ or shared files/".to_string(),
+            reason: "source path must be relative to feature files/ or shared files/".to_string(),
         });
     }
     normalize_target_path(&slashed)
@@ -859,7 +979,7 @@ impl DesiredHook {
     }
 
     pub fn matches_only_filter(&self, filter: &str) -> bool {
-        filter == "hook" || filter == self.name || self.origin.profile_name() == Some(filter)
+        filter == "hook" || filter == self.name || self.origin.feature_name() == Some(filter)
     }
 }
 
@@ -976,18 +1096,18 @@ impl DesiredResource {
             return true;
         }
         match self {
-            Self::ScoopBucket(b) => b.origins.iter().any(|o| o.profile_name() == Some(filter)),
-            Self::Package(p) => p.origins.iter().any(|o| o.profile_name() == Some(filter)),
-            Self::Toolchain(t) => t.origins.iter().any(|o| o.profile_name() == Some(filter)),
-            Self::Directory(d) => d.origins.iter().any(|o| o.profile_name() == Some(filter)),
-            Self::PathEntry(p) => p.origins.iter().any(|o| o.profile_name() == Some(filter)),
-            Self::GitRepo(r) => r.origin.profile_name() == Some(filter),
-            Self::Dotfile(d) => d.origin.profile_name() == Some(filter),
-            Self::RegistryValue(r) => r.origin.profile_name() == Some(filter),
-            Self::EnvVar(e) => e.origin.profile_name() == Some(filter),
-            Self::Systemd(s) => s.origin.profile_name() == Some(filter),
-            Self::EtcFile(f) => f.origin.profile_name() == Some(filter),
-            Self::Task(t) => t.origin.profile_name() == Some(filter),
+            Self::ScoopBucket(b) => b.origins.iter().any(|o| o.feature_name() == Some(filter)),
+            Self::Package(p) => p.origins.iter().any(|o| o.feature_name() == Some(filter)),
+            Self::Toolchain(t) => t.origins.iter().any(|o| o.feature_name() == Some(filter)),
+            Self::Directory(d) => d.origins.iter().any(|o| o.feature_name() == Some(filter)),
+            Self::PathEntry(p) => p.origins.iter().any(|o| o.feature_name() == Some(filter)),
+            Self::GitRepo(r) => r.origin.feature_name() == Some(filter),
+            Self::Dotfile(d) => d.origin.feature_name() == Some(filter),
+            Self::RegistryValue(r) => r.origin.feature_name() == Some(filter),
+            Self::EnvVar(e) => e.origin.feature_name() == Some(filter),
+            Self::Systemd(s) => s.origin.feature_name() == Some(filter),
+            Self::EtcFile(f) => f.origin.feature_name() == Some(filter),
+            Self::Task(t) => t.origin.feature_name() == Some(filter),
         }
     }
 }
@@ -1044,7 +1164,7 @@ mod tests {
             elevated: false,
             shell: None,
             override_existing: false,
-            origin: ResourceOrigin::Profile("base".into()),
+            origin: ResourceOrigin::Feature("base".into()),
         };
         assert!(hook.matches_resource(&ResourceId::new("dotfile", ".config/hypr/hyprland.conf")));
         assert!(hook.matches_resource(&ResourceId::new("pacman", "hyprland")));

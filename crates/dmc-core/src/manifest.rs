@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::status::SyncStatus;
 
-/// Platform/OS scoping condition on a Profile.
+/// Platform/OS scoping condition on a Feature.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WhenCondition {
@@ -19,7 +19,12 @@ pub struct WhenCondition {
 
 impl WhenCondition {
     pub fn matches(&self, os: &str, distro: &str, distro_like: &[String], arch: &str) -> bool {
-        if !self.os.is_empty() && !self.os.iter().any(|o| o.eq_ignore_ascii_case(os)) {
+        if !self.os.is_empty()
+            && !self
+                .os
+                .iter()
+                .any(|o| crate::model::normalize_os(o).eq_ignore_ascii_case(os))
+        {
             return false;
         }
         if !self.distro.is_empty()
@@ -242,7 +247,7 @@ pub enum DotfileMode {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DotfileEntry {
-    /// Relative path inside `profiles/<name>/files/` (or shared root `files/`).
+    /// Relative path inside `features/<name>/files/` (for directory Features) or shared root `files/`.
     pub source: String,
     /// Target path (e.g. `~/.config/nvim/init.lua`).
     pub target: String,
@@ -258,7 +263,7 @@ pub struct DotfileEntry {
     /// Optional per-file age identity reference (file path, SSH key path, or `pass://` URI).
     #[serde(default)]
     pub age_identity: Option<String>,
-    /// Allow this definition to win a collision with another Profile's definition.
+    /// Allow this definition to win a collision with another Feature's definition.
     #[serde(default, rename = "override")]
     pub override_existing: bool,
     /// Optional executable bit on Unix.
@@ -486,18 +491,18 @@ pub struct MachineManifest {
     pub id: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
-    /// Optional declared OS (`linux`, `windows`, `macos`) for cross-platform validation.
+    /// Required declared OS (`linux`, `windows`, `macos`), auto-filled by `dmc init`.
+    pub os: String,
+    /// Required declared distro (`arch`, `cachyos`, `windows11`, etc.), auto-filled by `dmc init`.
+    pub distro: String,
+    /// Optional parent distro family tokens (e.g. `["arch"]` on CachyOS), auto-filled by `dmc init`.
     #[serde(default)]
-    pub os: Option<String>,
-    /// Optional declared distro (`arch`, `windows11`, etc.) for cross-platform validation.
+    pub distro_like: Vec<String>,
+    /// Required declared CPU architecture (`x86_64`, `aarch64`), auto-filled by `dmc init`.
+    pub arch: String,
+    /// Enabled Feature names (must include all compatible `always = true` Features).
     #[serde(default)]
-    pub distro: Option<String>,
-    /// Optional declared CPU architecture (`x86_64`, `aarch64`) for cross-platform validation.
-    #[serde(default)]
-    pub arch: Option<String>,
-    /// Activated Profile names.
-    #[serde(default)]
-    pub profiles: Vec<String>,
+    pub features: Vec<String>,
     /// Canonical resource IDs to opt out of (e.g. `pacman:nano`, `dotfile:.bashrc`).
     #[serde(default)]
     pub exclude: Vec<String>,
@@ -525,22 +530,13 @@ pub struct MachineManifest {
     pub hooks: Vec<HookEntry>,
 }
 
-/// Declarative Profile manifest stored at `profiles/<name>/profile.toml`.
+/// Platform-scoped override section inside a Feature manifest (`[os.<name>]`, `[distro.<name>]`, `[arch.<name>]`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ProfileManifest {
-    /// Profile name (optional; defaults to directory name, validated to match if set).
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
-    /// Child Profiles included before this Profile's own defaults and resources.
+pub struct PlatformScopedConfig {
+    /// Child Features included only when this platform scope matches.
     #[serde(default)]
     pub include: Vec<String>,
-    /// Optional platform scoping conditions.
-    #[serde(default)]
-    pub when: Option<WhenCondition>,
-    /// Profile default variables.
     #[serde(default)]
     #[schemars(with = "BTreeMap<String, serde_json::Value>")]
     pub vars: BTreeMap<String, toml::Value>,
@@ -564,6 +560,69 @@ pub struct ProfileManifest {
     pub hooks: Vec<HookEntry>,
 }
 
+/// Declarative Feature manifest stored at `features/<name>.toml` (flat default)
+/// or `features/<name>/feature.toml` (when colocating feature-specific files).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FeatureManifest {
+    /// Feature name (optional; defaults to file stem / directory name, validated to match if set).
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Mandatory always-on Feature: auto-included in `dmc init`, cannot be disabled,
+    /// and required on every compatible Machine by `dmc validate`.
+    #[serde(default)]
+    pub always: bool,
+    /// Child Features included before this Feature's own defaults and resources.
+    #[serde(default)]
+    pub include: Vec<String>,
+    /// Optional top-level platform condition for truly OS-exclusive Features (e.g. `hyprland`).
+    #[serde(default)]
+    pub when: Option<WhenCondition>,
+    /// Feature default variables.
+    #[serde(default)]
+    #[schemars(with = "BTreeMap<String, serde_json::Value>")]
+    pub vars: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    pub secrets: SecretsConfig,
+    #[serde(default)]
+    pub packages: PackagesConfig,
+    #[serde(default)]
+    pub toolchains: ToolchainsConfig,
+    #[serde(default)]
+    pub directories: Vec<DirectoryEntry>,
+    #[serde(default)]
+    pub git_repos: Vec<GitRepoEntry>,
+    #[serde(default)]
+    pub dotfiles: Vec<DotfileEntry>,
+    #[serde(default)]
+    pub os_settings: OsSettingsConfig,
+    #[serde(default)]
+    pub tasks: Vec<TaskEntry>,
+    #[serde(default)]
+    pub hooks: Vec<HookEntry>,
+    /// OS-scoped overrides (`[os.linux]`, `[os.windows]`, `[os.macos]`, ...).
+    #[serde(default)]
+    pub os: BTreeMap<String, PlatformScopedConfig>,
+    /// Distro-scoped overrides (`[distro.arch]`, `[distro.cachyos]`, `[distro.ubuntu]`, ...).
+    #[serde(default)]
+    pub distro: BTreeMap<String, PlatformScopedConfig>,
+    /// CPU-architecture-scoped overrides (`[arch.x86_64]`, `[arch.aarch64]`, ...).
+    #[serde(default)]
+    pub arch: BTreeMap<String, PlatformScopedConfig>,
+}
+
+impl FeatureManifest {
+    /// Whether this Feature's optional top-level `[when]` condition matches `facts`.
+    pub fn matches_facts(&self, facts: &crate::model::MachineFacts) -> bool {
+        match &self.when {
+            Some(cond) => cond.matches(&facts.os, &facts.distro, &facts.distro_like, &facts.arch),
+            None => true,
+        }
+    }
+}
+
 /// Untracked local-only variable and secret-reference overrides stored outside the State Repository (`local.toml`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -574,14 +633,14 @@ pub struct LocalOverrides {
     pub secrets: SecretsConfig,
 }
 
-/// Generate a JSON Schema bundle covering MachineManifest, ProfileManifest, and SyncStatus.
+/// Generate a JSON Schema bundle covering MachineManifest, FeatureManifest, and SyncStatus.
 pub fn combined_json_schema() -> serde_json::Value {
     serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "Declarative Machine Config Schemas",
         "definitions": {
             "machine": schema_for!(MachineManifest),
-            "profile": schema_for!(ProfileManifest),
+            "feature": schema_for!(FeatureManifest),
             "sync_status": schema_for!(SyncStatus),
         }
     })
@@ -591,6 +650,6 @@ pub fn machine_json_schema() -> serde_json::Value {
     serde_json::to_value(schema_for!(MachineManifest)).expect("schema serializes")
 }
 
-pub fn profile_json_schema() -> serde_json::Value {
-    serde_json::to_value(schema_for!(ProfileManifest)).expect("schema serializes")
+pub fn feature_json_schema() -> serde_json::Value {
+    serde_json::to_value(schema_for!(FeatureManifest)).expect("schema serializes")
 }

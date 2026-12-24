@@ -222,14 +222,14 @@ fn write_file(root: &std::path::Path, rel: &str, content: &str) {
 }
 
 #[test]
-fn detects_profile_cycles_and_missing_includes() {
+fn detects_feature_cycles_and_missing_includes() {
     let tmp = TempDir::new().unwrap();
-    write_file(tmp.path(), "profiles/a/profile.toml", "include = [\"b\"]\n");
-    write_file(tmp.path(), "profiles/b/profile.toml", "include = [\"a\"]\n");
+    write_file(tmp.path(), "features/a.toml", "include = [\"b\"]\n");
+    write_file(tmp.path(), "features/b.toml", "include = [\"a\"]\n");
     write_file(
         tmp.path(),
         "machines/m1.toml",
-        "os = \"linux\"\ndistro = \"arch\"\nprofiles = [\"a\"]\n",
+        "os = \"linux\"\ndistro = \"arch\"\narch = \"x86_64\"\nfeatures = [\"a\"]\n",
     );
 
     let report = validate_repo(tmp.path(), &ValidationOptions::default());
@@ -243,24 +243,24 @@ fn detects_profile_cycles_and_missing_includes() {
 }
 
 #[test]
-fn enforces_single_override_and_machine_beats_profile() {
+fn enforces_single_override_and_machine_beats_feature() {
     let tmp = TempDir::new().unwrap();
-    write_file(tmp.path(), "profiles/p1/files/a.txt", "from p1");
-    write_file(tmp.path(), "profiles/p2/files/b.txt", "from p2");
+    write_file(tmp.path(), "features/f1/files/a.txt", "from f1");
+    write_file(tmp.path(), "features/f2/files/b.txt", "from f2");
     write_file(
         tmp.path(),
-        "profiles/p1/profile.toml",
+        "features/f1/feature.toml",
         "[[dotfiles]]\nsource = \"a.txt\"\ntarget = \"~/.testrc\"\n",
     );
     write_file(
         tmp.path(),
-        "profiles/p2/profile.toml",
+        "features/f2/feature.toml",
         "[[dotfiles]]\nsource = \"b.txt\"\ntarget = \"~/.testrc\"\n",
     );
     write_file(
         tmp.path(),
         "machines/m1.toml",
-        "os = \"linux\"\nprofiles = [\"p1\", \"p2\"]\n",
+        "os = \"linux\"\ndistro = \"arch\"\narch = \"x86_64\"\nfeatures = [\"f1\", \"f2\"]\n",
     );
 
     // 0 overrides -> fail
@@ -271,12 +271,12 @@ fn enforces_single_override_and_machine_beats_profile() {
     // 2 overrides -> fail
     write_file(
         tmp.path(),
-        "profiles/p1/profile.toml",
+        "features/f1/feature.toml",
         "[[dotfiles]]\nsource = \"a.txt\"\ntarget = \"~/.testrc\"\noverride = true\n",
     );
     write_file(
         tmp.path(),
-        "profiles/p2/profile.toml",
+        "features/f2/feature.toml",
         "[[dotfiles]]\nsource = \"b.txt\"\ntarget = \"~/.testrc\"\noverride = true\n",
     );
     let r = validate_repo(tmp.path(), &ValidationOptions::default());
@@ -286,23 +286,23 @@ fn enforces_single_override_and_machine_beats_profile() {
     // 1 override -> pass
     write_file(
         tmp.path(),
-        "profiles/p1/profile.toml",
+        "features/f1/feature.toml",
         "[[dotfiles]]\nsource = \"a.txt\"\ntarget = \"~/.testrc\"\n",
     );
     let r = validate_repo(tmp.path(), &ValidationOptions::default());
     assert!(r.is_ok(), "unexpected issues: {:?}", r.issues);
 
-    // Machine-level definition beats both profiles even with 0 overrides on profiles
+    // Machine-level definition beats both features even with 0 overrides on features
     write_file(
         tmp.path(),
-        "profiles/p2/profile.toml",
+        "features/f2/feature.toml",
         "[[dotfiles]]\nsource = \"b.txt\"\ntarget = \"~/.testrc\"\n",
     );
     write_file(tmp.path(), "files/m.txt", "from machine");
     write_file(
         tmp.path(),
         "machines/m1.toml",
-        "os = \"linux\"\nprofiles = [\"p1\", \"p2\"]\n[[dotfiles]]\nsource = \"m.txt\"\ntarget = \"~/.testrc\"\n",
+        "os = \"linux\"\ndistro = \"arch\"\narch = \"x86_64\"\nfeatures = [\"f1\", \"f2\"]\n[[dotfiles]]\nsource = \"m.txt\"\ntarget = \"~/.testrc\"\n",
     );
     let resolved = resolve_machine_from_repo(tmp.path(), "m1", None, &BTreeMap::new()).unwrap();
     assert_eq!(resolved.resources.len(), 1);
@@ -317,18 +317,18 @@ fn variable_layering_and_secret_placeholder_dry_render() {
     let tmp = TempDir::new().unwrap();
     write_file(
         tmp.path(),
-        "profiles/base/profile.toml",
-        "[vars]\neditor = \"vim\"\ntheme = \"dark\"\n[[dotfiles]]\nsource = \"cfg.tmpl\"\ntarget = \"~/.cfg\"\n",
+        "features/base/feature.toml",
+        "always = true\n[vars]\neditor = \"vim\"\ntheme = \"dark\"\n[[dotfiles]]\nsource = \"cfg.tmpl\"\ntarget = \"~/.cfg\"\n",
     );
     write_file(
         tmp.path(),
-        "profiles/base/files/cfg.tmpl",
-        "os={{ os }}\neditor={{ editor }}\ntheme={{ theme }}\nlocal={{ local_only }}\nsecret={{ secret(\"pass://Vault/Item/Key\") }}\n",
+        "features/base/files/cfg.tmpl",
+        "os={{ os }}\nfeatures={{ features | join(',') }}\neditor={{ editor }}\ntheme={{ theme }}\nlocal={{ local_only }}\nsecret={{ secret(\"pass://Vault/Item/Key\") }}\n",
     );
     write_file(
         tmp.path(),
         "machines/m1.toml",
-        "os = \"linux\"\ndistro = \"arch\"\nprofiles = [\"base\"]\n[vars]\neditor = \"nvim\"\n",
+        "os = \"linux\"\ndistro = \"arch\"\narch = \"x86_64\"\nfeatures = [\"base\"]\n[vars]\neditor = \"nvim\"\n",
     );
 
     let mut local_vars = BTreeMap::new();
@@ -353,13 +353,13 @@ fn dangling_exclude_warns_normally_and_errors_under_strict() {
     let tmp = TempDir::new().unwrap();
     write_file(
         tmp.path(),
-        "profiles/base/profile.toml",
-        "[packages]\npacman = [\"git\"]\n",
+        "features/base.toml",
+        "always = true\n[packages]\npacman = [\"git\"]\n",
     );
     write_file(
         tmp.path(),
         "machines/m1.toml",
-        "os = \"linux\"\nprofiles = [\"base\"]\nexclude = [\"pacman:nano\", \"pacman:git\"]\n",
+        "os = \"linux\"\ndistro = \"arch\"\narch = \"x86_64\"\nfeatures = [\"base\"]\nexclude = [\"pacman:nano\", \"pacman:git\"]\n",
     );
 
     let warn_report = validate_repo(tmp.path(), &ValidationOptions::default());
@@ -385,7 +385,7 @@ fn provenance_orphan_pruning_reinstall_and_crash_recovery() {
     write_file(
         tmp.path(),
         "machines/m1.toml",
-        "os = \"linux\"\ndistro = \"arch\"\n[packages]\npacman = [\"git\", \"ripgrep\", \"fd\"]\n",
+        "os = \"linux\"\ndistro = \"arch\"\narch = \"x86_64\"\n[packages]\npacman = [\"git\", \"ripgrep\", \"fd\"]\n",
     );
 
     let pacman = FakeProvider::new("pacman", ExecutionPhase::Packages, true);
@@ -491,7 +491,7 @@ fn provenance_orphan_pruning_reinstall_and_crash_recovery() {
     write_file(
         tmp.path(),
         "machines/m1.toml",
-        "os = \"linux\"\ndistro = \"arch\"\n[packages]\npacman = [\"fd\"]\n",
+        "os = \"linux\"\ndistro = \"arch\"\narch = \"x86_64\"\n[packages]\npacman = [\"fd\"]\n",
     );
     let resolved2 = resolve_machine_from_repo(
         tmp.path(),
@@ -526,7 +526,7 @@ fn provenance_orphan_pruning_reinstall_and_crash_recovery() {
     write_file(
         tmp.path(),
         "machines/m2.toml",
-        "os = \"windows\"\n[packages]\nscoop = [\"a\", \"b\"]\n",
+        "os = \"windows\"\ndistro = \"windows11\"\narch = \"x86_64\"\n[packages]\nscoop = [\"a\", \"b\"]\n",
     );
     let resolved_crash = resolve_machine_from_repo(
         tmp.path(),
@@ -573,7 +573,7 @@ fn provenance_orphan_pruning_reinstall_and_crash_recovery() {
 fn schema_and_sync_status_serialize_cleanly() {
     let schema = combined_json_schema();
     assert!(schema["definitions"]["machine"].is_object());
-    assert!(schema["definitions"]["profile"].is_object());
+    assert!(schema["definitions"]["feature"].is_object());
     assert!(schema["definitions"]["sync_status"].is_object());
 
     let status = SyncStatus {
@@ -593,4 +593,218 @@ fn schema_and_sync_status_serialize_cleanly() {
     };
     assert_eq!(status.format_prompt(), "");
     assert!(status.format_waybar().contains("converged"));
+}
+
+#[test]
+fn cross_platform_feature_filters_providers_and_resolves_scoped_overrides() {
+    let tmp = TempDir::new().unwrap();
+    write_file(tmp.path(), "files/default.conf", "default");
+    write_file(tmp.path(), "files/linux.conf", "linux");
+    write_file(tmp.path(), "files/cachyos.conf", "cachyos");
+    write_file(tmp.path(), "files/win.conf", "windows");
+    write_file(
+        tmp.path(),
+        "features/base.toml",
+        r#"
+description = "Baseline"
+always = true
+
+[packages]
+pacman = ["ripgrep"]
+winget = ["BurntSushi.ripgrep.MSVC"]
+
+[vars]
+shell = "sh"
+
+[[dotfiles]]
+source = "default.conf"
+target = "~/.app.conf"
+
+[os.linux.vars]
+shell = "zsh"
+
+[[os.linux.dotfiles]]
+source = "linux.conf"
+target = "~/.app.conf"
+
+[distro.arch.vars]
+aur_note = "arch-family"
+
+[distro.cachyos.vars]
+shell = "fish"
+
+[[distro.cachyos.dotfiles]]
+source = "cachyos.conf"
+target = "~/.app.conf"
+
+[os.windows.vars]
+shell = "pwsh"
+
+[[os.windows.dotfiles]]
+source = "win.conf"
+target = "~/.app.conf"
+"#,
+    );
+    write_file(
+        tmp.path(),
+        "machines/cachy.toml",
+        "os = \"linux\"\ndistro = \"cachyos\"\ndistro_like = [\"arch\"]\narch = \"x86_64\"\nfeatures = [\"base\"]\n",
+    );
+    write_file(
+        tmp.path(),
+        "machines/win.toml",
+        "os = \"windows\"\ndistro = \"windows11\"\narch = \"x86_64\"\nfeatures = [\"base\"]\n",
+    );
+
+    let report = validate_repo(
+        tmp.path(),
+        &ValidationOptions {
+            strict: true,
+            ..Default::default()
+        },
+    );
+    assert!(report.is_ok(), "unexpected issues: {:?}", report.issues);
+    assert_eq!(report.features_checked, 1);
+    assert_eq!(report.machines_checked, 2);
+
+    // On CachyOS: pacman included, winget filtered out, distro.cachyos beats os.linux beats top-level.
+    let cachy = resolve_machine_from_repo(tmp.path(), "cachy", None, &BTreeMap::new()).unwrap();
+    assert_eq!(cachy.vars["shell"], toml::Value::String("fish".into()));
+    assert_eq!(
+        cachy.vars["aur_note"],
+        toml::Value::String("arch-family".into())
+    );
+    let cachy_ids: BTreeSet<String> = cachy
+        .resources
+        .iter()
+        .map(|r| r.resource_id().to_string())
+        .collect();
+    assert!(cachy_ids.contains("pacman:ripgrep"));
+    assert!(!cachy_ids.contains("winget:BurntSushi.ripgrep.MSVC"));
+    let cachy_df = cachy
+        .resources
+        .iter()
+        .find_map(|r| match r {
+            DesiredResource::Dotfile(d) => Some(d),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(cachy_df.source_rel, "cachyos.conf");
+
+    // On Windows: winget included, pacman filtered out, os.windows beats top-level.
+    let win = resolve_machine_from_repo(tmp.path(), "win", None, &BTreeMap::new()).unwrap();
+    assert_eq!(win.vars["shell"], toml::Value::String("pwsh".into()));
+    let win_ids: BTreeSet<String> = win
+        .resources
+        .iter()
+        .map(|r| r.resource_id().to_string())
+        .collect();
+    assert!(win_ids.contains("winget:BurntSushi.ripgrep.MSVC"));
+    assert!(!win_ids.contains("pacman:ripgrep"));
+    let win_df = win
+        .resources
+        .iter()
+        .find_map(|r| match r {
+            DesiredResource::Dotfile(d) => Some(d),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(win_df.source_rel, "win.conf");
+}
+
+#[test]
+fn enforces_always_features_layout_and_rejects_impossible_configs() {
+    // 1. Legacy profiles/ layout rejected with clear migration hint.
+    let legacy = TempDir::new().unwrap();
+    write_file(legacy.path(), "profiles/base/profile.toml", "[packages]\n");
+    let r = validate_repo(legacy.path(), &ValidationOptions::default());
+    assert!(!r.is_ok());
+    assert_eq!(r.issues[0].code, "legacy_layout");
+
+    // 2. Duplicate flat + directory feature rejected.
+    let dup = TempDir::new().unwrap();
+    write_file(dup.path(), "features/gaming.toml", "[packages]\n");
+    write_file(dup.path(), "features/gaming/feature.toml", "[packages]\n");
+    let r = validate_repo(dup.path(), &ValidationOptions::default());
+    assert!(!r.is_ok());
+    assert_eq!(r.issues[0].code, "duplicate_feature");
+
+    // 3. Incomplete feature directory rejected.
+    let inc = TempDir::new().unwrap();
+    std::fs::create_dir_all(inc.path().join("features/broken")).unwrap();
+    let r = validate_repo(inc.path(), &ValidationOptions::default());
+    assert!(!r.is_ok());
+    assert_eq!(r.issues[0].code, "incomplete_feature_dir");
+
+    // 4. Missing always=true feature, incompatible feature, wrong-OS machine provider,
+    //    and impossible scoped provider inside feature are ALL hard errors.
+    let imp = TempDir::new().unwrap();
+    write_file(imp.path(), "features/base.toml", "always = true\n");
+    write_file(
+        imp.path(),
+        "features/hyprland.toml",
+        "[when]\nos = [\"linux\"]\n[os.windows.vars]\nbad = true\n",
+    );
+    write_file(
+        imp.path(),
+        "features/bad-scope.toml",
+        "[os.windows.packages]\npacman = [\"git\"]\n[distro.ubuntu.packages]\npacman = [\"fd\"]\n",
+    );
+    write_file(
+        imp.path(),
+        "machines/win1.toml",
+        "os = \"windows\"\ndistro = \"windows11\"\narch = \"x86_64\"\nfeatures = [\"hyprland\"]\n[packages]\npacman = [\"htop\"]\n",
+    );
+    let r = validate_repo(imp.path(), &ValidationOptions::default());
+    let codes: BTreeSet<&str> = r.issues.iter().map(|i| i.code.as_str()).collect();
+    assert!(codes.contains("missing_always_feature"), "codes: {codes:?}");
+    assert!(codes.contains("incompatible_feature"), "codes: {codes:?}");
+    assert!(
+        codes.contains("incompatible_machine_provider"),
+        "codes: {codes:?}"
+    );
+    assert!(
+        codes.contains("impossible_platform_scope"),
+        "codes: {codes:?}"
+    );
+    assert!(
+        codes.contains("impossible_platform_provider"),
+        "codes: {codes:?}"
+    );
+
+    // 5. Missing required platform fields fail parse/validation.
+    let missing_fields = TempDir::new().unwrap();
+    write_file(
+        missing_fields.path(),
+        "machines/incomplete.toml",
+        "os = \"linux\"\n",
+    );
+    let r = validate_repo(missing_fields.path(), &ValidationOptions::default());
+    assert!(!r.is_ok());
+}
+
+#[test]
+fn machine_platform_compatibility_matches_os_and_distro_family() {
+    let cachy = MachineFacts::for_validation_with_distro_like(
+        "host",
+        Some("linux"),
+        Some("cachyos"),
+        &["arch".into()],
+        Some("x86_64"),
+        vec![],
+    );
+    assert!(cachy.is_compatible_with_machine("linux", "arch", &[]));
+    assert!(cachy.is_compatible_with_machine("linux", "endeavouros", &["arch".into()]));
+    assert!(!cachy.is_compatible_with_machine("linux", "ubuntu", &["debian".into()]));
+    assert!(!cachy.is_compatible_with_machine("windows", "windows11", &[]));
+
+    let win = MachineFacts::for_validation(
+        "win",
+        Some("windows"),
+        Some("windows11"),
+        Some("x86_64"),
+        vec![],
+    );
+    assert!(win.is_compatible_with_machine("windows", "windows11", &[]));
+    assert!(!win.is_compatible_with_machine("linux", "arch", &[]));
 }

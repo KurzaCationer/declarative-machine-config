@@ -5,17 +5,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
 use crate::manifest::{
-    DirectoryEntry, DotfileEntry, DotfileMode, EnvVarEntry, EtcFileEntry, GitRepoEntry, HookEntry,
-    LocalOverrides, MachineManifest, OsSettingsConfig, PackageEntry, PackagesConfig, PathEntry,
-    ProfileManifest, RegistryEntry, RustupEntry, ScoopBucketEntry, SecretsConfig, SystemdEntry,
-    TaskEntry, ToolchainsConfig,
+    DirectoryEntry, DotfileEntry, DotfileMode, EnvVarEntry, EtcFileEntry, FeatureManifest,
+    GitRepoEntry, HookEntry, LocalOverrides, MachineManifest, OsSettingsConfig, PackageEntry,
+    PackagesConfig, PathEntry, PlatformScopedConfig, RegistryEntry, RustupEntry, ScoopBucketEntry,
+    SecretsConfig, SystemdEntry, TaskEntry, ToolchainsConfig,
 };
 use crate::model::{
     DesiredDirectory, DesiredDotfile, DesiredEnvVar, DesiredEtcFile, DesiredGitRepo, DesiredHook,
     DesiredPackage, DesiredPathEntry, DesiredRegistryValue, DesiredResource, DesiredScoopBucket,
     DesiredSystemdUnit, DesiredTask, DesiredToolchainItem, MachineFacts, PackageProviderKind,
-    ResourceId, ResourceOrigin, ToolchainProviderKind, normalize_registry_key,
-    normalize_target_path, validate_relative_source_path,
+    ResourceId, ResourceOrigin, ToolchainProviderKind, known_distro_like, normalize_os,
+    normalize_registry_key, normalize_target_path, validate_relative_source_path,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,12 +25,30 @@ pub struct DanglingExclude {
     pub normalized_id: String,
 }
 
+/// On-disk representation of a Feature manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeatureLayout {
+    /// Flat single file `features/<name>.toml` (dotfile sources resolve from shared root `files/`).
+    Flat,
+    /// Directory `features/<name>/feature.toml` with optional colocated `features/<name>/files/`.
+    Directory,
+}
+
+/// Parsed Feature manifest together with its on-disk path and layout.
+#[derive(Debug, Clone)]
+pub struct LoadedFeature {
+    pub name: String,
+    pub manifest_path: PathBuf,
+    pub layout: FeatureLayout,
+    pub manifest: FeatureManifest,
+}
+
 /// All parsed manifests loaded from a State Repository.
 #[derive(Debug, Clone)]
 pub struct RepoManifests {
     pub repo_dir: PathBuf,
     pub machines: BTreeMap<String, (PathBuf, MachineManifest)>,
-    pub profiles: BTreeMap<String, (PathBuf, ProfileManifest)>,
+    pub features: BTreeMap<String, LoadedFeature>,
 }
 
 /// Fully resolved declarative configuration for a single Machine.
@@ -39,7 +57,7 @@ pub struct ResolvedMachine {
     pub machine_id: String,
     pub repo_dir: PathBuf,
     pub facts: MachineFacts,
-    pub active_profiles: Vec<String>,
+    pub active_features: Vec<String>,
     pub aur_helper: String,
     pub vars: BTreeMap<String, toml::Value>,
     pub secrets_config: SecretsConfig,
@@ -65,7 +83,7 @@ pub fn load_machine_manifest(path: &Path) -> Result<MachineManifest> {
     })
 }
 
-pub fn load_profile_manifest(path: &Path) -> Result<ProfileManifest> {
+pub fn load_feature_manifest(path: &Path) -> Result<FeatureManifest> {
     let raw = std::fs::read_to_string(path).map_err(|e| CoreError::io(path, e))?;
     toml::from_str(&raw).map_err(|e| CoreError::TomlParse {
         path: path.to_path_buf(),
@@ -90,8 +108,16 @@ pub fn load_local_vars(path: &Path) -> Result<BTreeMap<String, toml::Value>> {
     Ok(load_local_overrides(path)?.vars)
 }
 
-/// Load all `machines/*.toml` and `profiles/*/profile.toml` manifests from `repo_dir`.
+/// Load all `machines/*.toml`, flat `features/*.toml`, and directory `features/*/feature.toml` manifests.
 pub fn load_repo_manifests(repo_dir: &Path) -> Result<RepoManifests> {
+    let legacy_profiles = repo_dir.join("profiles");
+    if legacy_profiles.exists() {
+        return Err(CoreError::LegacyLayout {
+            path: legacy_profiles,
+            message: "legacy 'profiles/' layout is no longer supported; migrate profiles to 'features/<name>.toml' (or 'features/<name>/feature.toml' when colocating dotfiles) and update machine manifests to use `features = [...]`".to_string(),
+        });
+    }
+
     let mut machines = BTreeMap::new();
     let machines_dir = repo_dir.join("machines");
     if machines_dir.is_dir() {
@@ -118,45 +144,105 @@ pub fn load_repo_manifests(repo_dir: &Path) -> Result<RepoManifests> {
         }
     }
 
-    let mut profiles = BTreeMap::new();
-    let profiles_dir = repo_dir.join("profiles");
-    if profiles_dir.is_dir() {
-        let mut entries: Vec<_> = std::fs::read_dir(&profiles_dir)
-            .map_err(|e| CoreError::io(&profiles_dir, e))?
+    let mut features: BTreeMap<String, LoadedFeature> = BTreeMap::new();
+    let features_dir = repo_dir.join("features");
+    if features_dir.is_dir() {
+        let mut entries: Vec<_> = std::fs::read_dir(&features_dir)
+            .map_err(|e| CoreError::io(&features_dir, e))?
             .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| CoreError::io(&profiles_dir, e))?;
+            .map_err(|e| CoreError::io(&features_dir, e))?;
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
-            let dir = entry.path();
-            if !dir.is_dir() {
-                continue;
+            let path = entry.path();
+            if path.is_file() {
+                if path.extension().and_then(|s| s.to_str()) != Some("toml") {
+                    continue;
+                }
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(|| CoreError::InvalidPath {
+                        path: path.display().to_string(),
+                        reason: "feature filename must be valid UTF-8".to_string(),
+                    })?
+                    .to_string();
+                if let Some(existing) = features.get(&name) {
+                    return Err(CoreError::DuplicateFeature {
+                        name,
+                        flat_path: path,
+                        dir_path: existing.manifest_path.clone(),
+                    });
+                }
+                let manifest = load_feature_manifest(&path)?;
+                features.insert(
+                    name.clone(),
+                    LoadedFeature {
+                        name,
+                        manifest_path: path,
+                        layout: FeatureLayout::Flat,
+                        manifest,
+                    },
+                );
+            } else if path.is_dir() {
+                let name = entry
+                    .file_name()
+                    .to_str()
+                    .ok_or_else(|| CoreError::InvalidPath {
+                        path: path.display().to_string(),
+                        reason: "feature directory name must be valid UTF-8".to_string(),
+                    })?
+                    .to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let manifest_path = path.join("feature.toml");
+                if !manifest_path.is_file() {
+                    return Err(CoreError::IncompleteFeatureDir { name, dir: path });
+                }
+                if let Some(existing) = features.get(&name) {
+                    return Err(CoreError::DuplicateFeature {
+                        name,
+                        flat_path: existing.manifest_path.clone(),
+                        dir_path: manifest_path,
+                    });
+                }
+                let manifest = load_feature_manifest(&manifest_path)?;
+                features.insert(
+                    name.clone(),
+                    LoadedFeature {
+                        name,
+                        manifest_path,
+                        layout: FeatureLayout::Directory,
+                        manifest,
+                    },
+                );
             }
-            let manifest_path = dir.join("profile.toml");
-            if !manifest_path.is_file() {
-                continue;
-            }
-            let name = entry
-                .file_name()
-                .to_str()
-                .ok_or_else(|| CoreError::InvalidPath {
-                    path: dir.display().to_string(),
-                    reason: "profile directory name must be valid UTF-8".to_string(),
-                })?
-                .to_string();
-            let manifest = load_profile_manifest(&manifest_path)?;
-            profiles.insert(name, (manifest_path, manifest));
         }
     }
 
     Ok(RepoManifests {
         repo_dir: repo_dir.to_path_buf(),
         machines,
-        profiles,
+        features,
     })
 }
 
-/// Verify that all profile `include` references exist and form an acyclic DAG.
-pub fn check_profile_graph(profiles: &BTreeMap<String, (PathBuf, ProfileManifest)>) -> Result<()> {
+/// Collect all child feature names referenced via `include` across top-level and platform scopes.
+fn all_feature_includes(manifest: &FeatureManifest) -> Vec<&str> {
+    let mut out: Vec<&str> = manifest.include.iter().map(String::as_str).collect();
+    for scope in manifest
+        .os
+        .values()
+        .chain(manifest.distro.values())
+        .chain(manifest.arch.values())
+    {
+        out.extend(scope.include.iter().map(String::as_str));
+    }
+    out
+}
+
+/// Verify that all feature `include` references exist and form an acyclic DAG.
+pub fn check_feature_graph(features: &BTreeMap<String, LoadedFeature>) -> Result<()> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Visit {
         Visiting,
@@ -165,7 +251,7 @@ pub fn check_profile_graph(profiles: &BTreeMap<String, (PathBuf, ProfileManifest
 
     fn dfs(
         name: &str,
-        profiles: &BTreeMap<String, (PathBuf, ProfileManifest)>,
+        features: &BTreeMap<String, LoadedFeature>,
         state: &mut BTreeMap<String, Visit>,
         stack: &mut Vec<String>,
     ) -> Result<()> {
@@ -177,16 +263,16 @@ pub fn check_profile_graph(profiles: &BTreeMap<String, (PathBuf, ProfileManifest
                     let mut cycle_nodes: Vec<&str> =
                         stack[start..].iter().map(String::as_str).collect();
                     cycle_nodes.push(name);
-                    Err(CoreError::ProfileCycle {
+                    Err(CoreError::FeatureCycle {
                         cycle: cycle_nodes.join(" -> "),
                     })
                 }
             };
         }
-        let (_, manifest) = profiles
+        let loaded = features
             .get(name)
-            .ok_or_else(|| CoreError::MissingProfile {
-                profile: name.to_string(),
+            .ok_or_else(|| CoreError::MissingFeature {
+                feature: name.to_string(),
                 from: stack
                     .last()
                     .cloned()
@@ -194,14 +280,14 @@ pub fn check_profile_graph(profiles: &BTreeMap<String, (PathBuf, ProfileManifest
             })?;
         state.insert(name.to_string(), Visit::Visiting);
         stack.push(name.to_string());
-        for child in &manifest.include {
-            if !profiles.contains_key(child) {
-                return Err(CoreError::MissingProfile {
-                    profile: child.clone(),
-                    from: format!("profile '{name}'"),
+        for child in all_feature_includes(&loaded.manifest) {
+            if !features.contains_key(child) {
+                return Err(CoreError::MissingFeature {
+                    feature: child.to_string(),
+                    from: format!("feature '{name}'"),
                 });
             }
-            dfs(child, profiles, state, stack)?;
+            dfs(child, features, state, stack)?;
         }
         stack.pop();
         state.insert(name.to_string(), Visit::Done);
@@ -210,13 +296,49 @@ pub fn check_profile_graph(profiles: &BTreeMap<String, (PathBuf, ProfileManifest
 
     let mut state = BTreeMap::new();
     let mut stack = Vec::new();
-    for name in profiles.keys() {
-        dfs(name, profiles, &mut state, &mut stack)?;
+    for name in features.keys() {
+        dfs(name, features, &mut state, &mut stack)?;
     }
     Ok(())
 }
 
-/// Resolve a single Machine from disk using live host facts (or custom `facts`) and optional local vars.
+/// Return matching scoped blocks inside a Feature in specificity order:
+/// `os` (rank 1) -> `distro_like` (rank 2) -> exact `distro` (rank 3) -> `arch` (rank 4).
+pub(crate) fn matching_feature_scopes<'a>(
+    manifest: &'a FeatureManifest,
+    facts: &MachineFacts,
+) -> Vec<(u8, &'a PlatformScopedConfig)> {
+    let mut scopes = Vec::new();
+    for (key, cfg) in &manifest.os {
+        if normalize_os(key).eq_ignore_ascii_case(&facts.os) {
+            scopes.push((1, cfg));
+        }
+    }
+    for (key, cfg) in &manifest.distro {
+        if !key.eq_ignore_ascii_case(&facts.distro)
+            && facts
+                .distro_like
+                .iter()
+                .any(|like| like.eq_ignore_ascii_case(key))
+        {
+            scopes.push((2, cfg));
+        }
+    }
+    for (key, cfg) in &manifest.distro {
+        if key.eq_ignore_ascii_case(&facts.distro) {
+            scopes.push((3, cfg));
+        }
+    }
+    for (key, cfg) in &manifest.arch {
+        if key.eq_ignore_ascii_case(&facts.arch) {
+            scopes.push((4, cfg));
+        }
+    }
+    scopes
+}
+
+/// Resolve a single Machine from disk using live host facts (overlaid with declared Machine
+/// platform facts) or custom `facts_override`, plus optional local vars.
 pub fn resolve_machine_from_repo(
     repo_dir: &Path,
     machine_id: &str,
@@ -231,29 +353,86 @@ pub fn resolve_machine_from_repo(
     }
     let (_, machine) = &manifests.machines[machine_id];
     let facts = facts_override.unwrap_or_else(|| {
-        let mut f = MachineFacts::detect(machine_id, machine.profiles.clone());
-        if let Some(os) = &machine.os {
-            f.os = crate::model::normalize_os(os);
+        let mut f = MachineFacts::detect(machine_id, machine.features.clone());
+        if !machine.os.trim().is_empty() {
+            f.os = normalize_os(&machine.os);
         }
-        if let Some(distro) = &machine.distro {
-            let normalized = distro.to_ascii_lowercase();
-            if normalized != f.distro {
-                f.distro_like = crate::model::known_distro_like(&normalized)
-                    .iter()
-                    .map(|s| (*s).to_string())
-                    .collect();
+        if !machine.distro.trim().is_empty() {
+            let normalized = machine.distro.trim().to_ascii_lowercase();
+            let mut merged_like: Vec<String> = machine
+                .distro_like
+                .iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if normalized == f.distro {
+                for live_like in &f.distro_like {
+                    if !merged_like.contains(live_like) {
+                        merged_like.push(live_like.clone());
+                    }
+                }
+            }
+            for fallback in known_distro_like(&normalized) {
+                let tok = (*fallback).to_string();
+                if !merged_like.contains(&tok) {
+                    merged_like.push(tok);
+                }
             }
             f.distro = normalized;
+            f.distro_like = merged_like;
         }
-        if let Some(arch) = &machine.arch {
-            f.arch = arch.clone();
+        if !machine.arch.trim().is_empty() {
+            f.arch = machine.arch.trim().to_string();
         }
         f
     });
     resolve_machine(&manifests, machine_id, &facts, local_vars)
 }
 
-/// Resolve a single Machine manifest against loaded profiles, facts, and local overrides.
+#[derive(Debug, Clone)]
+struct ScopedBucket<T> {
+    rank: u8,
+    items: Vec<T>,
+}
+
+fn push_scoped_candidate<T>(
+    map: &mut BTreeMap<String, ScopedBucket<T>>,
+    key: String,
+    rank: u8,
+    item: T,
+) {
+    match map.get_mut(&key) {
+        Some(bucket) if rank > bucket.rank => {
+            bucket.rank = rank;
+            bucket.items.clear();
+            bucket.items.push(item);
+        }
+        Some(bucket) if rank == bucket.rank => {
+            bucket.items.push(item);
+        }
+        Some(_) => {}
+        None => {
+            map.insert(
+                key,
+                ScopedBucket {
+                    rank,
+                    items: vec![item],
+                },
+            );
+        }
+    }
+}
+
+fn flush_scoped_buckets<T>(
+    local: BTreeMap<String, ScopedBucket<T>>,
+    global: &mut BTreeMap<String, Vec<T>>,
+) {
+    for (key, bucket) in local {
+        global.entry(key).or_default().extend(bucket.items);
+    }
+}
+
+/// Resolve a single Machine manifest against loaded Features, facts, and local overrides.
 pub fn resolve_machine(
     manifests: &RepoManifests,
     machine_id: &str,
@@ -269,36 +448,46 @@ pub fn resolve_machine(
         )
     })?;
 
-    // Build topological order of active profiles matching platform `[when]` conditions.
-    let mut ordered_profiles: Vec<String> = Vec::new();
+    // Build topological order of active features matching platform `[when]` conditions.
+    let mut ordered_features: Vec<String> = Vec::new();
     let mut visiting = BTreeSet::new();
     let mut visited = BTreeSet::new();
     let mut stack = Vec::new();
 
-    for top in &machine.profiles {
-        visit_profile(
+    for top in &machine.features {
+        visit_feature(
             top,
             &format!("machine '{machine_id}'"),
-            &manifests.profiles,
+            true,
+            machine_id,
+            &manifests.features,
             facts,
             &mut visiting,
             &mut visited,
             &mut stack,
-            &mut ordered_profiles,
+            &mut ordered_features,
         )?;
     }
 
-    // 1. Variable & secrets layering: built-in Machine facts -> Profile defaults -> Machine overrides -> local untracked overrides.
+    // 1. Variable & secrets layering:
+    //    built-in Machine facts -> Feature defaults (top-level -> os -> distro_like -> distro -> arch)
+    //    -> Machine overrides -> local untracked overrides.
     let mut final_facts = facts.clone();
-    final_facts.profiles = ordered_profiles.clone();
+    final_facts.features = ordered_features.clone();
     let mut vars = final_facts.to_vars_map();
     let mut secrets_config = SecretsConfig::default();
-    for pname in &ordered_profiles {
-        let (_, pmanifest) = &manifests.profiles[pname];
-        for (k, v) in &pmanifest.vars {
+    for fname in &ordered_features {
+        let loaded = &manifests.features[fname];
+        for (k, v) in &loaded.manifest.vars {
             vars.insert(k.clone(), v.clone());
         }
-        secrets_config.merge_from(&pmanifest.secrets);
+        secrets_config.merge_from(&loaded.manifest.secrets);
+        for (_, scope) in matching_feature_scopes(&loaded.manifest, &final_facts) {
+            for (k, v) in &scope.vars {
+                vars.insert(k.clone(), v.clone());
+            }
+            secrets_config.merge_from(&scope.secrets);
+        }
     }
     for (k, v) in &machine.vars {
         vars.insert(k.clone(), v.clone());
@@ -308,7 +497,7 @@ pub fn resolve_machine(
         vars.insert(k.clone(), v.clone());
     }
 
-    // 2. Collect unioned and unique resource candidates across active Profiles then Machine.
+    // 2. Collect unioned and unique resource candidates across active Features then Machine.
     let mut aur_helper: Option<String> = None;
     let mut buckets: BTreeMap<String, DesiredScoopBucket> = BTreeMap::new();
     let mut packages: BTreeMap<(PackageProviderKind, String), DesiredPackage> = BTreeMap::new();
@@ -326,114 +515,141 @@ pub fn resolve_machine(
     let mut task_candidates: BTreeMap<String, Vec<DesiredTask>> = BTreeMap::new();
     let mut hook_candidates: BTreeMap<String, Vec<DesiredHook>> = BTreeMap::new();
 
-    for pname in &ordered_profiles {
-        let (_, pmanifest) = &manifests.profiles[pname];
-        let origin = ResourceOrigin::Profile(pname.clone());
-        collect_packages(
-            &pmanifest.packages,
+    for fname in &ordered_features {
+        let loaded = &manifests.features[fname];
+        let origin = ResourceOrigin::Feature(fname.clone());
+
+        let mut local_git_repos: BTreeMap<String, ScopedBucket<DesiredGitRepo>> = BTreeMap::new();
+        let mut local_dotfiles: BTreeMap<String, ScopedBucket<DesiredDotfile>> = BTreeMap::new();
+        let mut local_registry: BTreeMap<String, ScopedBucket<DesiredRegistryValue>> =
+            BTreeMap::new();
+        let mut local_env: BTreeMap<String, ScopedBucket<DesiredEnvVar>> = BTreeMap::new();
+        let mut local_systemd: BTreeMap<String, ScopedBucket<DesiredSystemdUnit>> = BTreeMap::new();
+        let mut local_etc: BTreeMap<String, ScopedBucket<DesiredEtcFile>> = BTreeMap::new();
+        let mut local_tasks: BTreeMap<String, ScopedBucket<DesiredTask>> = BTreeMap::new();
+        let mut local_hooks: BTreeMap<String, ScopedBucket<DesiredHook>> = BTreeMap::new();
+
+        collect_layer_resources(
+            &manifests.repo_dir,
+            Some(loaded),
+            &final_facts,
             &origin,
+            0,
+            &loaded.manifest.packages,
+            &loaded.manifest.toolchains,
+            &loaded.manifest.directories,
+            &loaded.manifest.git_repos,
+            &loaded.manifest.dotfiles,
+            &loaded.manifest.os_settings,
+            &loaded.manifest.tasks,
+            &loaded.manifest.hooks,
             &mut aur_helper,
             &mut buckets,
             &mut packages,
-        );
-        collect_toolchains(&pmanifest.toolchains, &origin, &mut toolchains);
-        collect_directories(&pmanifest.directories, &origin, &mut directories)?;
-        for repo in &pmanifest.git_repos {
-            let cand = build_git_repo_candidate(repo, origin.clone())?;
-            git_repo_candidates
-                .entry(cand.target_normalized.clone())
-                .or_default()
-                .push(cand);
-        }
-        for df in &pmanifest.dotfiles {
-            let cand =
-                build_dotfile_candidate(&manifests.repo_dir, Some(pname), df, origin.clone())?;
-            dotfile_candidates
-                .entry(cand.target_normalized.clone())
-                .or_default()
-                .push(cand);
-        }
-        collect_os_settings(
-            &manifests.repo_dir,
-            Some(pname),
-            &final_facts.os,
-            &pmanifest.os_settings,
-            &origin,
-            &mut registry_candidates,
-            &mut env_candidates,
+            &mut toolchains,
+            &mut directories,
             &mut path_entries,
-            &mut systemd_candidates,
-            &mut etc_candidates,
+            &mut local_git_repos,
+            &mut local_dotfiles,
+            &mut local_registry,
+            &mut local_env,
+            &mut local_systemd,
+            &mut local_etc,
+            &mut local_tasks,
+            &mut local_hooks,
         )?;
-        for task in &pmanifest.tasks {
-            let cand = build_task_candidate(task, origin.clone());
-            task_candidates
-                .entry(cand.name.clone())
-                .or_default()
-                .push(cand);
+
+        for (rank, scope) in matching_feature_scopes(&loaded.manifest, &final_facts) {
+            collect_layer_resources(
+                &manifests.repo_dir,
+                Some(loaded),
+                &final_facts,
+                &origin,
+                rank,
+                &scope.packages,
+                &scope.toolchains,
+                &scope.directories,
+                &scope.git_repos,
+                &scope.dotfiles,
+                &scope.os_settings,
+                &scope.tasks,
+                &scope.hooks,
+                &mut aur_helper,
+                &mut buckets,
+                &mut packages,
+                &mut toolchains,
+                &mut directories,
+                &mut path_entries,
+                &mut local_git_repos,
+                &mut local_dotfiles,
+                &mut local_registry,
+                &mut local_env,
+                &mut local_systemd,
+                &mut local_etc,
+                &mut local_tasks,
+                &mut local_hooks,
+            )?;
         }
-        for hook in &pmanifest.hooks {
-            let cand = build_hook_candidate(hook, origin.clone());
-            hook_candidates
-                .entry(cand.name.clone())
-                .or_default()
-                .push(cand);
-        }
+
+        flush_scoped_buckets(local_git_repos, &mut git_repo_candidates);
+        flush_scoped_buckets(local_dotfiles, &mut dotfile_candidates);
+        flush_scoped_buckets(local_registry, &mut registry_candidates);
+        flush_scoped_buckets(local_env, &mut env_candidates);
+        flush_scoped_buckets(local_systemd, &mut systemd_candidates);
+        flush_scoped_buckets(local_etc, &mut etc_candidates);
+        flush_scoped_buckets(local_tasks, &mut task_candidates);
+        flush_scoped_buckets(local_hooks, &mut hook_candidates);
     }
 
     let machine_origin = ResourceOrigin::Machine(machine_id.to_string());
-    if let Some(h) = &machine.packages.aur_helper {
-        aur_helper = Some(h.clone());
-    }
-    collect_packages(
-        &machine.packages,
+    let mut machine_git_repos: BTreeMap<String, ScopedBucket<DesiredGitRepo>> = BTreeMap::new();
+    let mut machine_dotfiles: BTreeMap<String, ScopedBucket<DesiredDotfile>> = BTreeMap::new();
+    let mut machine_registry: BTreeMap<String, ScopedBucket<DesiredRegistryValue>> =
+        BTreeMap::new();
+    let mut machine_env: BTreeMap<String, ScopedBucket<DesiredEnvVar>> = BTreeMap::new();
+    let mut machine_systemd: BTreeMap<String, ScopedBucket<DesiredSystemdUnit>> = BTreeMap::new();
+    let mut machine_etc: BTreeMap<String, ScopedBucket<DesiredEtcFile>> = BTreeMap::new();
+    let mut machine_tasks: BTreeMap<String, ScopedBucket<DesiredTask>> = BTreeMap::new();
+    let mut machine_hooks: BTreeMap<String, ScopedBucket<DesiredHook>> = BTreeMap::new();
+
+    collect_layer_resources(
+        &manifests.repo_dir,
+        None,
+        &final_facts,
         &machine_origin,
+        0,
+        &machine.packages,
+        &machine.toolchains,
+        &machine.directories,
+        &machine.git_repos,
+        &machine.dotfiles,
+        &machine.os_settings,
+        &machine.tasks,
+        &machine.hooks,
         &mut aur_helper,
         &mut buckets,
         &mut packages,
-    );
-    collect_toolchains(&machine.toolchains, &machine_origin, &mut toolchains);
-    collect_directories(&machine.directories, &machine_origin, &mut directories)?;
-    for repo in &machine.git_repos {
-        let cand = build_git_repo_candidate(repo, machine_origin.clone())?;
-        git_repo_candidates
-            .entry(cand.target_normalized.clone())
-            .or_default()
-            .push(cand);
-    }
-    for df in &machine.dotfiles {
-        let cand = build_dotfile_candidate(&manifests.repo_dir, None, df, machine_origin.clone())?;
-        dotfile_candidates
-            .entry(cand.target_normalized.clone())
-            .or_default()
-            .push(cand);
-    }
-    collect_os_settings(
-        &manifests.repo_dir,
-        None,
-        &final_facts.os,
-        &machine.os_settings,
-        &machine_origin,
-        &mut registry_candidates,
-        &mut env_candidates,
+        &mut toolchains,
+        &mut directories,
         &mut path_entries,
-        &mut systemd_candidates,
-        &mut etc_candidates,
+        &mut machine_git_repos,
+        &mut machine_dotfiles,
+        &mut machine_registry,
+        &mut machine_env,
+        &mut machine_systemd,
+        &mut machine_etc,
+        &mut machine_tasks,
+        &mut machine_hooks,
     )?;
-    for task in &machine.tasks {
-        let cand = build_task_candidate(task, machine_origin.clone());
-        task_candidates
-            .entry(cand.name.clone())
-            .or_default()
-            .push(cand);
-    }
-    for hook in &machine.hooks {
-        let cand = build_hook_candidate(hook, machine_origin.clone());
-        hook_candidates
-            .entry(cand.name.clone())
-            .or_default()
-            .push(cand);
-    }
+
+    flush_scoped_buckets(machine_git_repos, &mut git_repo_candidates);
+    flush_scoped_buckets(machine_dotfiles, &mut dotfile_candidates);
+    flush_scoped_buckets(machine_registry, &mut registry_candidates);
+    flush_scoped_buckets(machine_env, &mut env_candidates);
+    flush_scoped_buckets(machine_systemd, &mut systemd_candidates);
+    flush_scoped_buckets(machine_etc, &mut etc_candidates);
+    flush_scoped_buckets(machine_tasks, &mut task_candidates);
+    flush_scoped_buckets(machine_hooks, &mut hook_candidates);
 
     let aur_helper = aur_helper.unwrap_or_else(|| "paru".to_string());
     if aur_helper != "paru" && aur_helper != "yay" {
@@ -596,7 +812,7 @@ pub fn resolve_machine(
         machine_id: machine_id.to_string(),
         repo_dir: manifests.repo_dir.clone(),
         facts: final_facts,
-        active_profiles: ordered_profiles,
+        active_features: ordered_features,
         aur_helper,
         vars,
         secrets_config,
@@ -607,10 +823,87 @@ pub fn resolve_machine(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn visit_profile(
+fn collect_layer_resources(
+    repo_dir: &Path,
+    feature: Option<&LoadedFeature>,
+    facts: &MachineFacts,
+    origin: &ResourceOrigin,
+    rank: u8,
+    packages_cfg: &PackagesConfig,
+    toolchains_cfg: &ToolchainsConfig,
+    directories_cfg: &[DirectoryEntry],
+    git_repos_cfg: &[GitRepoEntry],
+    dotfiles_cfg: &[DotfileEntry],
+    os_settings_cfg: &OsSettingsConfig,
+    tasks_cfg: &[TaskEntry],
+    hooks_cfg: &[HookEntry],
+    aur_helper: &mut Option<String>,
+    buckets: &mut BTreeMap<String, DesiredScoopBucket>,
+    packages: &mut BTreeMap<(PackageProviderKind, String), DesiredPackage>,
+    toolchains: &mut BTreeMap<(ToolchainProviderKind, String), DesiredToolchainItem>,
+    directories: &mut BTreeMap<String, DesiredDirectory>,
+    path_entries: &mut BTreeMap<String, DesiredPathEntry>,
+    git_repo_candidates: &mut BTreeMap<String, ScopedBucket<DesiredGitRepo>>,
+    dotfile_candidates: &mut BTreeMap<String, ScopedBucket<DesiredDotfile>>,
+    registry_candidates: &mut BTreeMap<String, ScopedBucket<DesiredRegistryValue>>,
+    env_candidates: &mut BTreeMap<String, ScopedBucket<DesiredEnvVar>>,
+    systemd_candidates: &mut BTreeMap<String, ScopedBucket<DesiredSystemdUnit>>,
+    etc_candidates: &mut BTreeMap<String, ScopedBucket<DesiredEtcFile>>,
+    task_candidates: &mut BTreeMap<String, ScopedBucket<DesiredTask>>,
+    hook_candidates: &mut BTreeMap<String, ScopedBucket<DesiredHook>>,
+) -> Result<()> {
+    collect_packages(packages_cfg, origin, facts, aur_helper, buckets, packages);
+    collect_toolchains(toolchains_cfg, origin, toolchains);
+    collect_directories(directories_cfg, origin, directories)?;
+    for repo in git_repos_cfg {
+        let cand = build_git_repo_candidate(repo, origin.clone())?;
+        push_scoped_candidate(
+            git_repo_candidates,
+            cand.target_normalized.clone(),
+            rank,
+            cand,
+        );
+    }
+    for df in dotfiles_cfg {
+        let cand = build_dotfile_candidate(repo_dir, feature, df, origin.clone())?;
+        push_scoped_candidate(
+            dotfile_candidates,
+            cand.target_normalized.clone(),
+            rank,
+            cand,
+        );
+    }
+    collect_os_settings(
+        repo_dir,
+        feature,
+        facts,
+        rank,
+        os_settings_cfg,
+        origin,
+        registry_candidates,
+        env_candidates,
+        path_entries,
+        systemd_candidates,
+        etc_candidates,
+    )?;
+    for task in tasks_cfg {
+        let cand = build_task_candidate(task, origin.clone());
+        push_scoped_candidate(task_candidates, cand.name.clone(), rank, cand);
+    }
+    for hook in hooks_cfg {
+        let cand = build_hook_candidate(hook, origin.clone());
+        push_scoped_candidate(hook_candidates, cand.name.clone(), rank, cand);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visit_feature(
     name: &str,
     from: &str,
-    profiles: &BTreeMap<String, (PathBuf, ProfileManifest)>,
+    require_compatible: bool,
+    machine_id: &str,
+    features: &BTreeMap<String, LoadedFeature>,
     facts: &MachineFacts,
     visiting: &mut BTreeSet<String>,
     visited: &mut BTreeSet<String>,
@@ -624,30 +917,40 @@ fn visit_profile(
         let start = stack.iter().position(|s| s == name).unwrap_or(0);
         let mut cycle_nodes: Vec<&str> = stack[start..].iter().map(String::as_str).collect();
         cycle_nodes.push(name);
-        return Err(CoreError::ProfileCycle {
+        return Err(CoreError::FeatureCycle {
             cycle: cycle_nodes.join(" -> "),
         });
     }
-    let (_, manifest) = profiles
+    let loaded = features
         .get(name)
-        .ok_or_else(|| CoreError::MissingProfile {
-            profile: name.to_string(),
+        .ok_or_else(|| CoreError::MissingFeature {
+            feature: name.to_string(),
             from: from.to_string(),
         })?;
 
-    if let Some(cond) = &manifest.when
-        && !cond.matches(&facts.os, &facts.distro, &facts.distro_like, &facts.arch)
-    {
+    if !loaded.manifest.matches_facts(facts) {
+        if require_compatible {
+            return Err(CoreError::IncompatiblePlatform {
+                machine_id: machine_id.to_string(),
+                detail: format!(
+                    "feature '{name}' is not compatible with {}/{}/{}",
+                    facts.os, facts.distro, facts.arch
+                ),
+            });
+        }
         return Ok(());
     }
 
     visiting.insert(name.to_string());
     stack.push(name.to_string());
-    for child in &manifest.include {
-        visit_profile(
+
+    for child in &loaded.manifest.include {
+        visit_feature(
             child,
-            &format!("profile '{name}'"),
-            profiles,
+            &format!("feature '{name}'"),
+            false,
+            machine_id,
+            features,
             facts,
             visiting,
             visited,
@@ -655,6 +958,23 @@ fn visit_profile(
             out,
         )?;
     }
+    for (_, scope) in matching_feature_scopes(&loaded.manifest, facts) {
+        for child in &scope.include {
+            visit_feature(
+                child,
+                &format!("feature '{name}'"),
+                false,
+                machine_id,
+                features,
+                facts,
+                visiting,
+                visited,
+                stack,
+                out,
+            )?;
+        }
+    }
+
     stack.pop();
     visiting.remove(name);
     visited.insert(name.to_string());
@@ -665,42 +985,55 @@ fn visit_profile(
 fn collect_packages(
     cfg: &PackagesConfig,
     origin: &ResourceOrigin,
+    facts: &MachineFacts,
     aur_helper: &mut Option<String>,
     buckets: &mut BTreeMap<String, DesiredScoopBucket>,
     packages: &mut BTreeMap<(PackageProviderKind, String), DesiredPackage>,
 ) {
-    if let Some(h) = &cfg.aur_helper {
-        *aur_helper = Some(h.clone());
+    if facts.is_arch_family() {
+        if let Some(h) = &cfg.aur_helper {
+            *aur_helper = Some(h.clone());
+        }
+        for entry in &cfg.pacman {
+            insert_package(packages, PackageProviderKind::Pacman, entry, origin);
+        }
+        for entry in &cfg.aur {
+            insert_package(packages, PackageProviderKind::Aur, entry, origin);
+        }
     }
-    for entry in &cfg.scoop_buckets {
-        insert_bucket(buckets, entry, origin);
+    if facts.os == "windows" {
+        for entry in &cfg.scoop_buckets {
+            insert_bucket(buckets, entry, origin);
+        }
+        for entry in &cfg.winget {
+            insert_package(packages, PackageProviderKind::Winget, entry, origin);
+        }
+        for entry in &cfg.scoop {
+            insert_package(packages, PackageProviderKind::Scoop, entry, origin);
+        }
+        for entry in &cfg.choco {
+            insert_package(packages, PackageProviderKind::Choco, entry, origin);
+        }
     }
-    for entry in &cfg.pacman {
-        insert_package(packages, PackageProviderKind::Pacman, entry, origin);
+    if facts.is_debian_family() {
+        for entry in &cfg.apt {
+            insert_package(packages, PackageProviderKind::Apt, entry, origin);
+        }
     }
-    for entry in &cfg.aur {
-        insert_package(packages, PackageProviderKind::Aur, entry, origin);
+    if facts.is_fedora_family() {
+        for entry in &cfg.dnf {
+            insert_package(packages, PackageProviderKind::Dnf, entry, origin);
+        }
     }
-    for entry in &cfg.winget {
-        insert_package(packages, PackageProviderKind::Winget, entry, origin);
+    if facts.os == "linux" {
+        for entry in &cfg.flatpak {
+            insert_package(packages, PackageProviderKind::Flatpak, entry, origin);
+        }
     }
-    for entry in &cfg.scoop {
-        insert_package(packages, PackageProviderKind::Scoop, entry, origin);
-    }
-    for entry in &cfg.choco {
-        insert_package(packages, PackageProviderKind::Choco, entry, origin);
-    }
-    for entry in &cfg.apt {
-        insert_package(packages, PackageProviderKind::Apt, entry, origin);
-    }
-    for entry in &cfg.dnf {
-        insert_package(packages, PackageProviderKind::Dnf, entry, origin);
-    }
-    for entry in &cfg.flatpak {
-        insert_package(packages, PackageProviderKind::Flatpak, entry, origin);
-    }
-    for entry in &cfg.brew {
-        insert_package(packages, PackageProviderKind::Brew, entry, origin);
+    if facts.os == "macos" {
+        for entry in &cfg.brew {
+            insert_package(packages, PackageProviderKind::Brew, entry, origin);
+        }
     }
 }
 
@@ -873,7 +1206,7 @@ fn build_git_repo_candidate(
 
 fn build_dotfile_candidate(
     repo_dir: &Path,
-    profile_name: Option<&str>,
+    feature: Option<&LoadedFeature>,
     entry: &DotfileEntry,
     origin: ResourceOrigin,
 ) -> Result<DesiredDotfile> {
@@ -895,7 +1228,7 @@ fn build_dotfile_candidate(
         });
     }
 
-    let source_path = resolve_source_path(repo_dir, profile_name, &source_rel);
+    let source_path = resolve_source_path(repo_dir, feature, &source_rel);
 
     Ok(DesiredDotfile {
         source_rel,
@@ -914,33 +1247,36 @@ fn build_dotfile_candidate(
 #[allow(clippy::too_many_arguments)]
 fn collect_os_settings(
     repo_dir: &Path,
-    profile_name: Option<&str>,
-    target_os: &str,
+    feature: Option<&LoadedFeature>,
+    facts: &MachineFacts,
+    rank: u8,
     cfg: &OsSettingsConfig,
     origin: &ResourceOrigin,
-    registry_out: &mut BTreeMap<String, Vec<DesiredRegistryValue>>,
-    env_out: &mut BTreeMap<String, Vec<DesiredEnvVar>>,
+    registry_out: &mut BTreeMap<String, ScopedBucket<DesiredRegistryValue>>,
+    env_out: &mut BTreeMap<String, ScopedBucket<DesiredEnvVar>>,
     path_out: &mut BTreeMap<String, DesiredPathEntry>,
-    systemd_out: &mut BTreeMap<String, Vec<DesiredSystemdUnit>>,
-    etc_out: &mut BTreeMap<String, Vec<DesiredEtcFile>>,
+    systemd_out: &mut BTreeMap<String, ScopedBucket<DesiredSystemdUnit>>,
+    etc_out: &mut BTreeMap<String, ScopedBucket<DesiredEtcFile>>,
 ) -> Result<()> {
-    for reg in &cfg.registry {
-        let cand = build_registry_candidate(reg, origin.clone())?;
-        let key = cand.canonical_item_id().to_ascii_lowercase();
-        registry_out.entry(key).or_default().push(cand);
+    if facts.os == "windows" {
+        for reg in &cfg.registry {
+            let cand = build_registry_candidate(reg, origin.clone())?;
+            let key = cand.canonical_item_id().to_ascii_lowercase();
+            push_scoped_candidate(registry_out, key, rank, cand);
+        }
     }
     for env in &cfg.env {
         let cand = build_env_candidate(env, origin.clone());
-        let key = if target_os == "windows" {
+        let key = if facts.os == "windows" {
             cand.canonical_item_id().to_ascii_lowercase()
         } else {
             cand.canonical_item_id()
         };
-        env_out.entry(key).or_default().push(cand);
+        push_scoped_candidate(env_out, key, rank, cand);
     }
     for p in &cfg.path {
-        let cand = build_path_candidate(p, target_os, origin);
-        let key = if target_os == "windows" {
+        let cand = build_path_candidate(p, &facts.os, origin);
+        let key = if facts.os == "windows" {
             cand.canonical_item_id().to_ascii_lowercase()
         } else {
             cand.canonical_item_id()
@@ -950,19 +1286,15 @@ fn collect_os_settings(
             slot.origins.push(origin.clone());
         }
     }
-    for svc in &cfg.systemd {
-        let cand = build_systemd_candidate(svc, origin.clone());
-        systemd_out
-            .entry(cand.canonical_item_id())
-            .or_default()
-            .push(cand);
-    }
-    for f in &cfg.etc_files {
-        let cand = build_etc_file_candidate(repo_dir, profile_name, f, origin.clone())?;
-        etc_out
-            .entry(cand.target_normalized.clone())
-            .or_default()
-            .push(cand);
+    if facts.os == "linux" {
+        for svc in &cfg.systemd {
+            let cand = build_systemd_candidate(svc, origin.clone());
+            push_scoped_candidate(systemd_out, cand.canonical_item_id(), rank, cand);
+        }
+        for f in &cfg.etc_files {
+            let cand = build_etc_file_candidate(repo_dir, feature, f, origin.clone())?;
+            push_scoped_candidate(etc_out, cand.target_normalized.clone(), rank, cand);
+        }
     }
     Ok(())
 }
@@ -1034,7 +1366,7 @@ fn build_systemd_candidate(entry: &SystemdEntry, origin: ResourceOrigin) -> Desi
 
 fn build_etc_file_candidate(
     repo_dir: &Path,
-    profile_name: Option<&str>,
+    feature: Option<&LoadedFeature>,
     entry: &EtcFileEntry,
     origin: ResourceOrigin,
 ) -> Result<DesiredEtcFile> {
@@ -1052,7 +1384,7 @@ fn build_etc_file_candidate(
     let is_template = entry
         .template
         .unwrap_or_else(|| source_rel.ends_with(".tmpl") || source_rel.ends_with(".tmpl.age"));
-    let source_path = resolve_source_path(repo_dir, profile_name, &source_rel);
+    let source_path = resolve_source_path(repo_dir, feature, &source_rel);
     Ok(DesiredEtcFile {
         source_rel,
         source_path,
@@ -1091,21 +1423,24 @@ fn build_hook_candidate(entry: &HookEntry, origin: ResourceOrigin) -> DesiredHoo
     }
 }
 
-fn resolve_source_path(repo_dir: &Path, profile_name: Option<&str>, source_rel: &str) -> PathBuf {
+fn resolve_source_path(
+    repo_dir: &Path,
+    feature: Option<&LoadedFeature>,
+    source_rel: &str,
+) -> PathBuf {
     let shared_path = join_rel(repo_dir.join("files"), source_rel);
-    if let Some(pname) = profile_name {
+    if let Some(feat) = feature
+        && feat.layout == FeatureLayout::Directory
+    {
         let colocated = join_rel(
-            repo_dir.join("profiles").join(pname).join("files"),
+            repo_dir.join("features").join(&feat.name).join("files"),
             source_rel,
         );
         if colocated.exists() || !shared_path.exists() {
-            colocated
-        } else {
-            shared_path
+            return colocated;
         }
-    } else {
-        shared_path
     }
+    shared_path
 }
 
 fn join_rel(base: PathBuf, rel: &str) -> PathBuf {
@@ -1138,7 +1473,7 @@ where
         .cloned()
         .collect();
 
-    // Machine-level definitions always beat Profile-level definitions.
+    // Machine-level definitions always beat Feature-level definitions.
     let pool = if !machine_defs.is_empty() {
         machine_defs
     } else {

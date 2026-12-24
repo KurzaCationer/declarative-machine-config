@@ -1,4 +1,5 @@
 use assert_cmd::Command;
+use dmc_core::MachineFacts;
 use predicates::prelude::*;
 use tempfile::TempDir;
 
@@ -14,14 +15,14 @@ fn validates_full_m2_schema_and_captures_toolchains() {
     let repo = tmp.path().join("repo");
     let state = tmp.path().join("state");
     std::fs::create_dir_all(repo.join("machines")).unwrap();
-    std::fs::create_dir_all(repo.join("profiles/dev/files")).unwrap();
+    std::fs::create_dir_all(repo.join("features/dev/files")).unwrap();
     std::fs::write(
-        repo.join("profiles/dev/files/secret.age"),
+        repo.join("features/dev/files/secret.age"),
         b"fake-age-ciphertext",
     )
     .unwrap();
     std::fs::write(
-        repo.join("profiles/dev/profile.toml"),
+        repo.join("features/dev/feature.toml"),
         r#"
 [secrets]
 age_identity_file = "~/.config/age/keys.txt"
@@ -87,7 +88,7 @@ command = "echo hook"
     .unwrap();
     std::fs::write(
         repo.join("machines/dev.toml"),
-        "id = \"dev\"\nos = \"linux\"\ndistro = \"arch\"\nprofiles = [\"dev\"]\n",
+        "id = \"dev\"\nos = \"linux\"\ndistro = \"arch\"\narch = \"x86_64\"\nfeatures = [\"dev\"]\n",
     )
     .unwrap();
 
@@ -105,8 +106,9 @@ command = "echo hook"
         .stdout
         .clone();
     let schema: serde_json::Value = serde_json::from_slice(&schema_out).unwrap();
-    let props = &schema["definitions"]["profile"]["properties"];
+    let props = &schema["definitions"]["feature"]["properties"];
     for key in [
+        "always",
         "secrets",
         "toolchains",
         "directories",
@@ -114,16 +116,19 @@ command = "echo hook"
         "os_settings",
         "tasks",
         "hooks",
+        "os",
+        "distro",
+        "arch",
     ] {
         assert!(props[key].is_object(), "missing schema key '{key}'");
     }
 
-    // Capture a toolchain item into profile.
+    // Capture a toolchain item into feature.
     dmc_cmd(&repo, &state)
-        .args(["--machine", "dev", "capture", "uv:mypy", "--profile", "dev"])
+        .args(["--machine", "dev", "capture", "uv:mypy", "--feature", "dev"])
         .assert()
         .success();
-    let updated = std::fs::read_to_string(repo.join("profiles/dev/profile.toml")).unwrap();
+    let updated = std::fs::read_to_string(repo.join("features/dev/feature.toml")).unwrap();
     assert!(updated.contains("\"mypy\""));
 
     // Doctor runs cleanly and reports pass-cli and M2 providers.
@@ -150,7 +155,7 @@ fn sync_runs_dirs_tasks_and_deduplicated_hooks_end_to_end() {
     let dir_b = work.join("dir_b");
     let hook_log = work.join("hook.log");
     let task_flag = work.join("task.done");
-    let os_name = if cfg!(windows) { "windows" } else { "linux" };
+    let facts = MachineFacts::detect("m2e2e", vec![]);
     let (check_cmd, apply_cmd, remove_cmd, hook_cmd) = if cfg!(windows) {
         (
             format!(
@@ -173,7 +178,9 @@ fn sync_runs_dirs_tasks_and_deduplicated_hooks_end_to_end() {
     let manifest = format!(
         r#"
 id = "m2e2e"
-os = "{os_name}"
+os = "{}"
+distro = "{}"
+arch = "{}"
 
 [[directories]]
 path = {}
@@ -192,6 +199,9 @@ name = "once"
 watch = ["directory:*", "task:marker"]
 command = {}
 "#,
+        facts.os,
+        facts.distro,
+        facts.arch,
         serde_json::to_string(&dir_a.display().to_string()).unwrap(),
         serde_json::to_string(&dir_b.display().to_string()).unwrap(),
         serde_json::to_string(&check_cmd).unwrap(),
@@ -227,7 +237,10 @@ command = {}
     std::fs::write(dir_b.join("keep.txt"), "important").unwrap();
     std::fs::write(
         repo.join("machines/m2e2e.toml"),
-        format!("id = \"m2e2e\"\nos = \"{os_name}\"\n"),
+        format!(
+            "id = \"m2e2e\"\nos = \"{}\"\ndistro = \"{}\"\narch = \"{}\"\n",
+            facts.os, facts.distro, facts.arch
+        ),
     )
     .unwrap();
     dmc_cmd(&repo, &state)

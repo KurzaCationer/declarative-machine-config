@@ -19,9 +19,9 @@ fn validates_tier2_schema_captures_and_reports_doctor_providers() {
     let repo = tmp.path().join("repo");
     let state = tmp.path().join("state");
     std::fs::create_dir_all(repo.join("machines")).unwrap();
-    std::fs::create_dir_all(repo.join("profiles/tier2")).unwrap();
+    std::fs::create_dir_all(repo.join("features")).unwrap();
     std::fs::write(
-        repo.join("profiles/tier2/profile.toml"),
+        repo.join("features/tier2.toml"),
         r#"
 [packages]
 apt = ["ripgrep"]
@@ -33,7 +33,7 @@ brew = ["jq"]
     .unwrap();
     std::fs::write(
         repo.join("machines/t2.toml"),
-        "id = \"t2\"\nos = \"linux\"\ndistro = \"ubuntu\"\nprofiles = [\"tier2\"]\n",
+        "id = \"t2\"\nos = \"linux\"\ndistro = \"ubuntu\"\narch = \"x86_64\"\nfeatures = [\"tier2\"]\n",
     )
     .unwrap();
 
@@ -66,12 +66,12 @@ brew = ["jq"]
             "t2",
             "capture",
             "apt:curl",
-            "--profile",
+            "--feature",
             "tier2",
         ])
         .assert()
         .success();
-    let updated = std::fs::read_to_string(repo.join("profiles/tier2/profile.toml")).unwrap();
+    let updated = std::fs::read_to_string(repo.join("features/tier2.toml")).unwrap();
     assert!(updated.contains("\"curl\""));
 
     let empty_bin = tmp.path().join("empty-bin");
@@ -97,7 +97,7 @@ brew = ["jq"]
     // Declaring scoop/choco makes them visible in doctor even when not installed.
     std::fs::write(
         repo.join("machines/t2.toml"),
-        "id = \"t2\"\nos = \"windows\"\nprofiles = [\"tier2\"]\n[packages]\nscoop = [\"ripgrep\"]\nchoco = [\"7zip\"]\n",
+        "id = \"t2\"\nos = \"windows\"\ndistro = \"windows11\"\narch = \"x86_64\"\nfeatures = [\"tier2\"]\n[packages]\nscoop = [\"ripgrep\"]\nchoco = [\"7zip\"]\n",
     )
     .unwrap();
     dmc_cmd(&repo, &state)

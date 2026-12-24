@@ -13,6 +13,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
+dialoguer.workspace = true
 directories.workspace = true
 dmc-core = { path = "../dmc-core" }
 dmc-providers = { path = "../dmc-providers" }

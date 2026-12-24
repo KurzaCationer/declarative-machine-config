@@ -19,11 +19,11 @@ pub use engine::{
 };
 pub use error::{CoreError, Result};
 pub use manifest::{
-    DirectoryEntry, DotfileEntry, DotfileMode, EnvVarEntry, EtcFileEntry, GitRepoEntry,
-    GitUpdateMode, HookEntry, LocalOverrides, MachineManifest, OsScope, OsSettingsConfig,
-    PackageEntry, PackagesConfig, PathEntry, ProfileManifest, RegistryEntry, RegistryValueType,
-    RustupEntry, ScoopBucketEntry, SecretsConfig, SystemdEntry, TaskEntry, ToolchainsConfig,
-    WhenCondition, combined_json_schema,
+    DirectoryEntry, DotfileEntry, DotfileMode, EnvVarEntry, EtcFileEntry, FeatureManifest,
+    GitRepoEntry, GitUpdateMode, HookEntry, LocalOverrides, MachineManifest, OsScope,
+    OsSettingsConfig, PackageEntry, PackagesConfig, PathEntry, PlatformScopedConfig, RegistryEntry,
+    RegistryValueType, RustupEntry, ScoopBucketEntry, SecretsConfig, SystemdEntry, TaskEntry,
+    ToolchainsConfig, WhenCondition, combined_json_schema,
 };
 pub use model::{
     DesiredDirectory, DesiredDotfile, DesiredEnvVar, DesiredEtcFile, DesiredGitRepo, DesiredHook,
@@ -38,7 +38,8 @@ pub use provider::{
     ProviderHealth,
 };
 pub use resolver::{
-    DanglingExclude, ResolvedMachine, load_local_overrides, load_local_vars, load_machine_manifest,
+    DanglingExclude, FeatureLayout, LoadedFeature, RepoManifests, ResolvedMachine,
+    load_feature_manifest, load_local_overrides, load_local_vars, load_machine_manifest,
     load_repo_manifests, resolve_machine, resolve_machine_from_repo,
 };
 pub use secrets::{

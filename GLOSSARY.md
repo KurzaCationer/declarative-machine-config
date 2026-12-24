@@ -5,16 +5,16 @@ A cross-platform system for keeping machines converged with declarative software
 ## Language
 
 **State Repository**:
-The git repository that acts as the declarative source of truth for **Machines**, **Profiles**, and managed files.
+The git repository that acts as the declarative source of truth for **Machines**, **Features**, and managed files.
 _Avoid_: Config Repository, dotfiles repo, source repo, manifest repo
 
 **Machine**:
-A single operating system installation declaratively defined in the **State Repository** with its own identity, variables, and activated **Profiles**; dual-booting two operating systems on one physical computer yields two distinct **Machines**.
+A single operating system installation declaratively defined in the **State Repository** with its own identity, variables, and enabled **Features**; dual-booting two operating systems on one physical computer yields two distinct **Machines**.
 _Avoid_: PC, host, computer, node
 
-**Profile**:
-A named, composable collection of **Resources** and included child **Profiles** that a **Machine** activates, optionally scoped by platform.
-_Avoid_: Module, bundle, role, preset
+**Feature**:
+A named, composable capability grouping **Resources** and included **Features** that a **Machine** enables independently—or inherits automatically when always-on—handling platform differences internally.
+_Avoid_: Profile, module, bundle, role, preset
 
 **Resource**:
 A single declarative unit of desired state on a **Machine**, such as a package, dotfile, managed directory, repository checkout, OS setting, or **Task**.
@@ -29,7 +29,7 @@ A **Resource**'s management lineage in **Local State**—either created by this 
 _Avoid_: Ownership, origin, source
 
 **Orphan**:
-A tool-created **Resource** in **Local State** that is no longer declared by the **Machine**'s active **Profiles**, making it eligible for removal on **Sync**.
+A tool-created **Resource** in **Local State** that is no longer declared by the **Machine**'s active **Features**, making it eligible for removal on **Sync**.
 _Avoid_: Stale resource, leftover, unmanaged item
 
 **Drift**:

@@ -28,7 +28,7 @@ id = "arch-smoke"
 os = "linux"
 distro = "arch"
 arch = "x86_64"
-profiles = ["base"]
+features = ["base"]
 [[directories]]
 path = "$TMP/new-dir"
 [[git_repos]]
@@ -64,7 +64,7 @@ id = "arch-smoke"
 os = "linux"
 distro = "arch"
 arch = "x86_64"
-profiles = ["base"]
+features = ["base"]
 EOF
 
 "$DMC" --repo-dir "$TMP/repo" --state-dir "$TMP/state" --machine arch-smoke sync --no-pull --yes
