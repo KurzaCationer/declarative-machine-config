@@ -1,4 +1,5 @@
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 
 cargo build --bin dmc
 $dmc = Join-Path $PWD 'target\debug\dmc.exe'
@@ -113,38 +114,17 @@ command = "echo fired>>\"$($hookLog.Replace('\', '\\'))\""
     Set-Content -Path (Join-Path $relDir 'SHA256SUMS.txt') -Value "$hash  $assetName"
     $reqLog = Join-Path $tmp 'req.log'
     $portFile = Join-Path $tmp 'port'
-    $srvJob = Start-Job -ScriptBlock {
-      param($root, $logPath, $portFile)
-      $tcp = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
-      $tcp.Start()
-      $port = $tcp.LocalEndpoint.Port
-      $tcp.Stop()
-      Set-Content -Path $portFile -Value "$port"
-      $listener = [System.Net.HttpListener]::new()
-      $listener.Prefixes.Add("http://127.0.0.1:$port/")
-      $listener.Start()
-      try {
-        while ($listener.IsListening) {
-          $ctx = $listener.GetContext()
-          $path = $ctx.Request.Url.AbsolutePath.TrimStart('/')
-          Add-Content -Path $logPath -Value $path
-          $full = Join-Path $root $path
-          if (Test-Path -LiteralPath $full) {
-            $bytes = [System.IO.File]::ReadAllBytes($full)
-            $ctx.Response.StatusCode = 200
-            $ctx.Response.ContentLength64 = $bytes.Length
-            $ctx.Response.OutputStream.Write($bytes, 0, $bytes.Length)
-          } else {
-            $ctx.Response.StatusCode = 404
-          }
-          $ctx.Response.Close()
-        }
-      } finally {
-        $listener.Stop()
-      }
-    } -ArgumentList $relDir.FullName, $reqLog, $portFile
+    # Own the server process directly. Stop-Job waits two minutes on a blocked GetContext().
+    $python = python -c "import sys; print(sys.executable)"
+    $server = Start-Process -FilePath $python -ArgumentList '.github/scripts/smoke-server.py', ('"{0}"' -f $tmp.FullName) -WindowStyle Hidden -PassThru
     try {
-      while (-not (Test-Path $portFile)) { Start-Sleep -Milliseconds 100 }
+      $deadline = [DateTime]::UtcNow.AddSeconds(15)
+      while (-not (Test-Path -LiteralPath $portFile)) {
+        if ($server.HasExited -or [DateTime]::UtcNow -ge $deadline) {
+          throw "Smoke HTTP server failed to start"
+        }
+        Start-Sleep -Milliseconds 100
+      }
       $port = (Get-Content $portFile).Trim()
       & .\scripts\install.ps1 -Version '0.1.0' -InstallDir $instDir.FullName -DownloadBaseUrl "http://127.0.0.1:$port" -NoPathModify
       $verOut = & (Join-Path $instDir 'dmc.exe') --version | Out-String
@@ -189,8 +169,9 @@ path = "$($destroyDir.Replace('\', '/'))"
       & $dmc --repo-dir $destroyRepo --state-dir $destroyState --machine win-destroy init --yes
       if (-not (Test-Path (Join-Path $destroyRepo 'machines\win-destroy.toml'))) { throw "Expected fresh init after destroy to succeed" }
     } finally {
-      Stop-Job $srvJob -ErrorAction SilentlyContinue
-      Remove-Job $srvJob -Force -ErrorAction SilentlyContinue
+      if (-not $server.HasExited) { $server.Kill() }
+      if (-not $server.WaitForExit(5000)) { throw "Smoke HTTP server did not stop" }
+      $server.Dispose()
     }
   } finally {
     $ErrorActionPreference = 'Continue'

@@ -110,27 +110,18 @@ mkdir -p "$TMP/release" "$TMP/install-bin"
 cp "$DMC" "$TMP/release/dmc-x86_64-unknown-linux-gnu"
 (cd "$TMP/release" && sha256sum dmc-x86_64-unknown-linux-gnu > SHA256SUMS.txt)
 
-python3 - "$TMP/release" "$TMP/req.log" "$TMP/port" <<'PY' &
-import http.server, os, sys
-root, log_path, port_path = sys.argv[1], sys.argv[2], sys.argv[3]
-class Handler(http.server.SimpleHTTPRequestHandler):
-    def __init__(self, *a, **kw):
-        super().__init__(*a, directory=root, **kw)
-    def do_GET(self):
-        with open(log_path, "a") as f:
-            f.write(self.path + "\n")
-        super().do_GET()
-    def log_message(self, *args):
-        pass
-srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-with open(port_path, "w") as f:
-    f.write(str(srv.server_address[1]))
-srv.serve_forever()
-PY
+python3 .github/scripts/smoke-server.py "$TMP" &
 SRV_PID=$!
 trap 'kill "$SRV_PID" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 
-while [ ! -s "$TMP/port" ]; do sleep 0.1; done
+deadline=$((SECONDS + 15))
+while [ ! -s "$TMP/port" ]; do
+  if ! kill -0 "$SRV_PID" 2>/dev/null || (( SECONDS >= deadline )); then
+    echo "Smoke HTTP server failed to start" >&2
+    exit 1
+  fi
+  sleep 0.1
+done
 PORT="$(cat "$TMP/port")"
 
 sh scripts/install.sh --version 0.1.0 --install-dir "$TMP/install-bin" --download-base-url "http://127.0.0.1:$PORT"
