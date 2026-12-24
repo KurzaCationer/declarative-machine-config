@@ -1,0 +1,129 @@
+description = "Reversible OS settings, escape-hatch tasks, and reactive hooks"
+
+[vars]
+inotify_max_watches = 524288
+
+[[dotfiles]]
+source = "app.conf"
+target = "~/.config/app/app.conf"
+
+# --- Reversible OS settings (`[os_settings]`) ---
+# Platform-bound entries (`registry`, `systemd`, `etc_files`) filter automatically by OS.
+
+[[os_settings.env]]
+name = "EDITOR"
+value = "nvim"
+scope = "user"
+
+[[os_settings.env]]
+name = "DMC_MANAGED"
+value = "1"
+# `machine` (or `system`) scope is privileged and batched into the single elevation boundary.
+scope = "machine"
+
+[[os_settings.path]]
+entry = "~/.local/bin"
+scope = "user"
+
+# Windows Registry (silently ignored on Linux/macOS)
+[[os_settings.registry]]
+key = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+name = "AppsUseLightTheme"
+value_type = "dword"
+value = 0
+
+[[os_settings.registry]]
+key = 'HKCU\Software\ExampleApp'
+# Empty string (or "@") targets the key's `(Default)` value.
+name = ""
+value_type = "string"
+value = "dmc-configured"
+
+[[os_settings.registry]]
+key = 'HKCU\Software\ExampleApp'
+name = "DataDir"
+value_type = "expand_string"
+value = '%LOCALAPPDATA%\ExampleApp'
+
+[[os_settings.registry]]
+key = 'HKCU\Software\ExampleApp'
+name = "CacheLimitBytes"
+value_type = "qword"
+value = 4294967296
+
+[[os_settings.registry]]
+key = 'HKCU\Software\ExampleApp'
+name = "SearchRoots"
+value_type = "multi_string"
+value = ['C:\Projects', 'D:\Archive']
+
+[[os_settings.registry]]
+# HKLM writes require elevation (batched into the single UAC worker).
+key = 'HKLM\SYSTEM\CurrentControlSet\Control\FileSystem'
+name = "LongPathsEnabled"
+value_type = "dword"
+value = 1
+
+# Linux systemd units (silently ignored on Windows/macOS)
+[[os_settings.systemd]]
+unit = "ssh-agent.service"
+scope = "user"
+enabled = true
+active = true
+
+[[os_settings.systemd]]
+unit = "sshd.service"
+scope = "system"
+enabled = true
+active = true
+
+# Linux /etc files (always elevated, reversible via backup)
+[[os_settings.etc_files]]
+source = "etc-sysctl.conf.tmpl"
+target = "/etc/sysctl.d/99-dmc.conf"
+mode = "0644"
+
+# --- OS-scoped PATH, escape-hatch Tasks, and reactive Hooks ---
+
+[[os.linux.os_settings.path]]
+entry = "/opt/tools/bin"
+scope = "machine"
+
+[[os.linux.tasks]]
+name = "ensure-xdg-marker"
+check = 'test -f "$HOME/.config/app/.initialized"'
+apply = 'touch "$HOME/.config/app/.initialized"'
+remove = 'rm -f "$HOME/.config/app/.initialized"'
+shell = "bash"
+
+[[os.linux.hooks]]
+name = "reload-sysctl"
+# Wildcard watch: runs once in Phase 7 if any file under `/etc/sysctl.d/` changed.
+watch = ["etc-file:/etc/sysctl.d/*"]
+command = "sysctl --system"
+elevated = true
+shell = "sh"
+
+[[os.linux.hooks]]
+name = "reload-user-systemd"
+watch = ["systemd:user:ssh-agent.service", "dotfile:~/.config/app/*"]
+command = "systemctl --user daemon-reload"
+
+[[os.windows.os_settings.path]]
+entry = 'C:\Tools\bin'
+scope = "machine"
+
+[[os.windows.tasks]]
+name = "ensure-ps-marker"
+check = 'if (Test-Path "$env:LOCALAPPDATA\ExampleApp\.initialized") { exit 0 } else { exit 1 }'
+apply = 'New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\ExampleApp" | Out-Null; New-Item -ItemType File -Force "$env:LOCALAPPDATA\ExampleApp\.initialized" | Out-Null'
+remove = 'Remove-Item -Force -ErrorAction SilentlyContinue "$env:LOCALAPPDATA\ExampleApp\.initialized"'
+elevated = false
+shell = "pwsh"
+
+[[os.windows.hooks]]
+name = "notify-theme-change"
+# Exact canonical resource ID watch
+watch = ['os-registry:HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme']
+command = "Write-Output 'Windows theme preference updated'"
+shell = "pwsh"

@@ -1,0 +1,6 @@
+id = "win11-box"
+description = "Windows 11 machine demonstrating registry, env/PATH, tasks, and hooks"
+os = "windows"
+distro = "windows11"
+arch = "x86_64"
+features = ["base", "system-tuning"]

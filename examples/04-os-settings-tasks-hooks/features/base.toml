@@ -1,0 +1,2 @@
+description = "Minimal baseline required on every machine"
+always = true

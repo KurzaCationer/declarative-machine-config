@@ -1,0 +1,6 @@
+description = "Minimal baseline required on every machine"
+always = true
+
+[packages]
+pacman = ["git"]
+winget = ["Git.Git"]

@@ -1,0 +1,9 @@
+id = "laptop-cachyos"
+description = "CachyOS laptop inheriting [distro.arch] via distro_like"
+os = "linux"
+distro = "cachyos"
+distro_like = ["arch"]
+arch = "x86_64"
+features = ["base", "hyprland"]
+# Opt out of a resource inherited from `base` (even though `base` is `always = true`).
+exclude = ["pacman:nano"]

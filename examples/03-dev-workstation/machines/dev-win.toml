@@ -1,0 +1,6 @@
+id = "dev-win"
+description = "Windows 11 development workstation"
+os = "windows"
+distro = "windows11"
+arch = "x86_64"
+features = ["base", "dev"]

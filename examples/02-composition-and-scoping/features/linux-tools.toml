@@ -1,0 +1,6 @@
+description = "Linux-only CLI helpers pulled in via [os.linux] include"
+
+[packages]
+pacman = ["jq"]
+apt = ["jq"]
+dnf = ["jq"]

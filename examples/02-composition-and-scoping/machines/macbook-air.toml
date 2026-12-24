@@ -1,0 +1,6 @@
+id = "macbook-air"
+description = "Apple Silicon Mac demonstrating brew + [arch.aarch64]"
+os = "macos"
+distro = "macos"
+arch = "aarch64"
+features = ["base"]

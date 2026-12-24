@@ -1,0 +1,12 @@
+# Copy this file to your machine-local state directory (OUTSIDE the git State Repository):
+#   Linux:      ~/.local/share/dmc/local.toml
+#   Windows 11: %LOCALAPPDATA%\dmc\local.toml
+#
+# Values here have highest precedence over feature and machine manifests.
+
+[vars]
+api_endpoint = "https://staging-api.example.com"
+
+[secrets]
+age_identity_file = "~/.config/age/work-override.txt"
+age_passphrase_env = "DMC_AGE_PASSPHRASE"

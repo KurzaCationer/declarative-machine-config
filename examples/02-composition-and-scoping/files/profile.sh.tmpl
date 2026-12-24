@@ -1,0 +1,6 @@
+# Generated for {{ machine_id }} (profile={{ profile_label }}, arch_tag={{ arch_tag }})
+export DMC_PROFILE="{{ profile_label }}"
+export DMC_ARCH_TAG="{{ arch_tag }}"
+{% if distro_like %}
+export DMC_DISTRO_FAMILY="{{ distro_like | join(',') }}"
+{% endif %}

@@ -1,0 +1,71 @@
+description = "Developer toolchains, workspace layout, git checkouts, and colocated dotfiles"
+
+[vars]
+workspace_dir = "~/workspace"
+
+[toolchains]
+mise = ["node@22", "python@3.13"]
+rustup_toolchains = ["stable", "nightly"]
+# Shorthand targets the default toolchain; table form pins a specific toolchain.
+rustup_components = [
+  "clippy",
+  { name = "rust-analyzer", toolchain = "nightly" },
+]
+rustup_targets = [
+  "wasm32-unknown-unknown",
+  { name = "x86_64-unknown-linux-musl", toolchain = "stable" },
+]
+cargo = ["cargo-nextest"]
+uv = ["ruff"]
+npm = ["typescript"]
+pnpm = ["@biomejs/biome"]
+vscode = ["rust-lang.rust-analyzer"]
+vscodium = ["tamasfe.even-better-toml"]
+cursor = ["esbenp.prettier-vscode"]
+
+# Pruned only if created by dmc AND completely empty.
+[[directories]]
+path = "~/workspace"
+
+[[directories]]
+path = "~/.ssh"
+# Unix octal permissions (ignored on Windows)
+mode = "0700"
+
+# Cloned when missing; never auto-deleted on prune (untracked with a warning instead).
+[[git_repos]]
+url = "https://github.com/nvim-lua/kickstart.nvim.git"
+target = "~/.config/nvim"
+branch = "master"
+# Fast-forward pull on sync only when the local checkout is clean.
+update = "ff-only"
+
+[[git_repos]]
+url = "https://github.com/tmux-plugins/tpm.git"
+target = "~/.tmux/plugins/tpm"
+update = "none"
+
+# Colocated in `features/dev/files/editorconfig`; `symlink` requires static, unencrypted files.
+[[dotfiles]]
+source = "editorconfig"
+target = "~/.editorconfig"
+mode = "symlink"
+
+# Explicitly enable MiniJinja rendering on a file without a `.tmpl` suffix and mark executable on Unix.
+[[dotfiles]]
+source = "dev-helper.sh"
+target = "~/.local/bin/dev-helper"
+mode = "copy"
+template = true
+executable = true
+
+# Explicitly disable template rendering on a `.tmpl` file so literal `{{ ... }}` passes through untouched.
+[[dotfiles]]
+source = "literal-snippet.tmpl"
+target = "~/.config/dev/literal-snippet.tmpl"
+template = false
+
+# Not present in `features/dev/files/`, so dmc falls back to shared root `files/shared-ignore`.
+[[dotfiles]]
+source = "shared-ignore"
+target = "~/.gitignore_global"

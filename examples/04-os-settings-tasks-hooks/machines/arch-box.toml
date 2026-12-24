@@ -1,0 +1,6 @@
+id = "arch-box"
+description = "Arch Linux machine demonstrating systemd, /etc files, tasks, and hooks"
+os = "linux"
+distro = "arch"
+arch = "x86_64"
+features = ["base", "system-tuning"]

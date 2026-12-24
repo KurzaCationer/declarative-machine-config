@@ -1,0 +1,16 @@
+id = "server-ubuntu"
+description = "ARM64 Ubuntu server demonstrating apt, [arch.aarch64], and machine-level overrides"
+os = "linux"
+distro = "ubuntu"
+distro_like = ["debian"]
+arch = "aarch64"
+features = ["base"]
+
+[packages]
+# Machine-level packages must match this machine's OS/distro family.
+apt = ["htop"]
+
+[[dotfiles]]
+# Machine-level definitions automatically beat feature definitions (no `override = true` needed).
+source = "aliases-ubuntu-server.sh"
+target = "~/.config/shell/aliases.sh"

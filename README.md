@@ -2,7 +2,7 @@
 
 Declarative Machine Config (`dmc`) is a single-binary cross-platform CLI for keeping Arch Linux and Windows 11 machines converged with declarative packages, dotfiles, and OS settings stored in a git **State Repository**.
 
-See [docs/design.md](docs/design.md) for architecture and CLI details, and [GLOSSARY.md](GLOSSARY.md) for canonical terminology.
+See [docs/design.md](docs/design.md) for architecture and CLI details, [GLOSSARY.md](GLOSSARY.md) for canonical terminology, and [examples/](examples/README.md) for runnable **State Repository** examples covering every config feature.
 
 ## Background Drift Indicator (`dmc tray`)
 

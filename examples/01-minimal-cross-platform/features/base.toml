@@ -1,0 +1,39 @@
+description = "Core baseline packages and dotfiles enabled on every machine"
+# Required on every compatible machine; auto-added by `dmc init` and enforced by `dmc validate`.
+always = true
+
+[vars]
+git_name = "Alex Rivera"
+git_email = "alex@example.com"
+editor = "nvim"
+
+[packages]
+# Arch-family Linux (silently ignored on Windows/macOS)
+pacman = ["git", "ripgrep"]
+# "paru" (default) or "yay"; prompts before bootstrapping if missing on Arch
+aur_helper = "paru"
+aur = ["starship-bin"]
+
+# Windows (silently ignored on Linux/macOS)
+winget = [
+  "Git.Git",
+  # Opt in to interactive installer UI for a single package
+  { id = "BurntSushi.ripgrep.MSVC", interactive = true },
+]
+# Scoop and Chocolatey are never auto-bootstrapped: they only error on Windows if declared and missing from PATH.
+scoop_buckets = [
+  "extras",
+  { name = "nerd-fonts", url = "https://github.com/ScoopInstaller/NerdFonts" },
+]
+scoop = ["starship"]
+choco = ["fd"]
+
+# Flat features resolve `source` paths from the shared root `files/` directory.
+[[dotfiles]]
+# `.tmpl` enables MiniJinja rendering automatically (default mode = "copy").
+source = "gitconfig.tmpl"
+target = "~/.gitconfig"
+
+[[dotfiles]]
+source = "starship.toml"
+target = "~/.config/starship.toml"

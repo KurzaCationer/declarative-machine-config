@@ -1,0 +1,6 @@
+id = "workstation-fedora"
+description = "Fedora workstation demonstrating dnf + flatpak"
+os = "linux"
+distro = "fedora"
+arch = "x86_64"
+features = ["base"]
