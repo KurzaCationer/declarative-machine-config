@@ -163,6 +163,11 @@ pub fn cmd_destroy(
         }
     }
 
+    #[cfg(windows)]
+    if will_delete_repo {
+        check_repo_delete_access(repo_dir)?;
+    }
+
     let ctx = ProviderContext {
         repo_dir,
         home_dir,
@@ -490,6 +495,50 @@ fn validate_safe_delete_dir(target: &Path, home_dir: &Path, label: &str) -> Resu
     Ok(())
 }
 
+#[cfg(windows)]
+fn check_repo_delete_access(path: &Path) -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    // Probe the checkout itself before uninstalling resources. Opening with
+    // DELETE access checks sharing without marking anything for deletion.
+    retry_sharing_violation(path, || {
+        std::fs::OpenOptions::new()
+            .access_mode(DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map(drop)
+    })
+    .with_context(|| format!("cannot delete State Repository {}", path.display()))
+}
+
+#[cfg(windows)]
+fn retry_sharing_violation(
+    path: &Path,
+    mut operation: impl FnMut() -> io::Result<()>,
+) -> Result<()> {
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+    let mut retries = 10;
+    loop {
+        match operation() {
+            Err(err) if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
+                if retries == 0 {
+                    return Err(err).with_context(|| format!(
+                        "{} is in use. Close programs or terminals using this directory and rerun `dmc destroy`",
+                        path.display()
+                    ));
+                }
+                retries -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            result => return Ok(result?),
+        }
+    }
+}
+
 /// Recursively remove a file or directory, clearing read-only attributes (e.g. Windows `.git` pack
 /// files) and never following symlinks outside the target tree.
 fn remove_dir_all_force(path: &Path) -> Result<()> {
@@ -529,8 +578,11 @@ fn remove_dir_all_force(path: &Path) -> Result<()> {
         let entry = entry.with_context(|| format!("failed to read entry in {}", path.display()))?;
         remove_dir_all_force(&entry.path())?;
     }
-    std::fs::remove_dir(path)
-        .with_context(|| format!("failed to remove directory {}", path.display()))?;
+    #[cfg(windows)]
+    let removed = retry_sharing_violation(path, || std::fs::remove_dir(path));
+    #[cfg(not(windows))]
+    let removed = std::fs::remove_dir(path);
+    removed.with_context(|| format!("failed to remove directory {}", path.display()))?;
     Ok(())
 }
 
@@ -559,6 +611,34 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn destroy_detects_a_locked_repo_and_retries_transient_locks() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&repo)
+            .unwrap();
+        let err = check_repo_delete_access(&repo).unwrap_err();
+        assert!(format!("{err:#}").contains("rerun `dmc destroy`"));
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(lock);
+        });
+        remove_dir_all_force(&repo).unwrap();
+        release.join().unwrap();
+        assert!(!repo.exists());
+    }
 
     #[test]
     fn remove_dir_all_force_deletes_readonly_files_without_following_symlinks() {
