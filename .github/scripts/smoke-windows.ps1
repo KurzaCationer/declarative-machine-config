@@ -161,6 +161,33 @@ command = "echo fired>>\"$($hookLog.Replace('\', '\\'))\""
       $updOut = & $dmc self-update --version 0.2.0 --base-url "http://127.0.0.1:$port" --target-exe $selfExe | Out-String
       if ($updOut -notmatch '0\.1\.0 -> 0\.2\.0') { throw "Unexpected self-update output: $updOut" }
       if (-not (Test-Path $selfExe)) { throw "Expected self-updated binary to exist" }
+
+      # Destroy smoke: sync a managed directory, destroy (removing resources, repo, and local state), and re-init fresh.
+      $destroyRepo = Join-Path $tmp 'destroy-repo'
+      $destroyState = Join-Path $tmp 'destroy-state'
+      $destroyDir = Join-Path $tmp 'destroy-dir'
+      & $dmc --repo-dir $destroyRepo --state-dir $destroyState --machine win-destroy init --yes
+      $destroyManifest = @"
+id = "win-destroy"
+os = "windows"
+distro = "windows11"
+arch = "x86_64"
+features = ["base"]
+[[directories]]
+path = "$($destroyDir.Replace('\', '/'))"
+"@
+      Set-Content -Path (Join-Path $destroyRepo 'machines\win-destroy.toml') -Value $destroyManifest
+      & $dmc --repo-dir $destroyRepo --state-dir $destroyState --machine win-destroy sync --no-pull --yes
+      if (-not (Test-Path $destroyDir)) { throw "Expected managed directory before destroy" }
+      $dryDestroy = & $dmc --repo-dir $destroyRepo --state-dir $destroyState destroy --dry-run | Out-String
+      if ($dryDestroy -notmatch 'delete local State Repository') { throw "Unexpected destroy dry-run output: $dryDestroy" }
+      if (-not (Test-Path $destroyDir)) { throw "Expected dry-run destroy not to remove directory" }
+      & $dmc --repo-dir $destroyRepo --state-dir $destroyState destroy --yes
+      if (Test-Path $destroyDir) { throw "Expected managed directory to be removed by destroy" }
+      if (Test-Path $destroyRepo) { throw "Expected local State Repository to be deleted by destroy" }
+      if (Test-Path $destroyState) { throw "Expected empty local state directory to be removed by destroy" }
+      & $dmc --repo-dir $destroyRepo --state-dir $destroyState --machine win-destroy init --yes
+      if (-not (Test-Path (Join-Path $destroyRepo 'machines\win-destroy.toml'))) { throw "Expected fresh init after destroy to succeed" }
     } finally {
       Stop-Job $srvJob -ErrorAction SilentlyContinue
       Remove-Job $srvJob -Force -ErrorAction SilentlyContinue

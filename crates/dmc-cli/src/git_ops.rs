@@ -88,3 +88,76 @@ pub fn pull_ff_only_if_clean(runner: &dyn CommandRunner, repo_dir: &Path) -> Opt
         Err(e) => Some(format!("notice: git pull --ff-only failed ({e})")),
     }
 }
+
+/// Read-only warnings shown before deleting the local State Repository checkout during `dmc destroy`.
+pub fn inspect_repo_deletion_warnings(runner: &dyn CommandRunner, repo_dir: &Path) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if !repo_dir.exists() {
+        return warnings;
+    }
+    if !repo_dir.join(".git").exists() {
+        if std::fs::read_dir(repo_dir).is_ok_and(|mut it| it.next().is_some()) {
+            warnings.push(
+                "directory is not a git repository; local files will be permanently deleted"
+                    .to_string(),
+            );
+        }
+        return warnings;
+    }
+
+    let repo_str = repo_dir.to_string_lossy().into_owned();
+    let dirty = runner
+        .run(&CommandSpec::new(
+            "git",
+            ["-C", &repo_str, "status", "--porcelain"],
+        ))
+        .ok()
+        .filter(|o| o.success())
+        .is_some_and(|o| !o.stdout.trim().is_empty());
+    if dirty {
+        warnings.push(
+            "local State Repository has uncommitted changes that will be permanently deleted"
+                .to_string(),
+        );
+    }
+
+    let has_upstream = runner
+        .run(&CommandSpec::new(
+            "git",
+            ["-C", &repo_str, "rev-parse", "--abbrev-ref", "@{u}"],
+        ))
+        .ok()
+        .is_some_and(|o| o.success());
+    if has_upstream {
+        let ahead = runner
+            .run(&CommandSpec::new(
+                "git",
+                ["-C", &repo_str, "rev-list", "--count", "@{u}..HEAD"],
+            ))
+            .ok()
+            .filter(|o| o.success())
+            .and_then(|o| o.stdout.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        if ahead > 0 {
+            warnings.push(format!(
+                "local State Repository has {ahead} unpushed commit(s) that will be permanently deleted"
+            ));
+        }
+    } else {
+        let has_commits = runner
+            .run(&CommandSpec::new(
+                "git",
+                ["-C", &repo_str, "rev-parse", "--verify", "HEAD"],
+            ))
+            .ok()
+            .is_some_and(|o| o.success());
+        if has_commits {
+            warnings.push(
+                "local State Repository has local commits with no configured upstream remote"
+                    .to_string(),
+            );
+        }
+    }
+
+    warnings
+}

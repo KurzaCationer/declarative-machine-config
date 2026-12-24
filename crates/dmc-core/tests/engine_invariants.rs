@@ -6,8 +6,9 @@ use dmc_core::{
     ApplyOutcome, CoreError, DesiredResource, ElevationSession, ExecutionPhase, InspectState,
     LocalState, LocalStateEntry, MachineFacts, PlaceholderSecretResolver, PlannedAction,
     PlannedActionKind, Provenance, Provider, ProviderContext, ResourceId, SyncHealth, SyncOptions,
-    SyncStatus, ValidationOptions, ValidationSeverity, WorkerRequest, WorkerResponse, build_plan,
-    combined_json_schema, execute_plan, resolve_machine_from_repo, validate_repo,
+    SyncStatus, ValidationOptions, ValidationSeverity, WorkerRequest, WorkerResponse,
+    build_destroy_plan, build_plan, combined_json_schema, execute_destroy_plan, execute_plan,
+    resolve_machine_from_repo, validate_repo,
 };
 use tempfile::TempDir;
 
@@ -807,4 +808,570 @@ fn machine_platform_compatibility_matches_os_and_distro_family() {
     );
     assert!(win.is_compatible_with_machine("windows", "windows11", &[]));
     assert!(!win.is_compatible_with_machine("linux", "arch", &[]));
+}
+
+#[derive(Clone)]
+struct ReversibleFakeProvider {
+    inner: FakeProvider,
+}
+
+impl ReversibleFakeProvider {
+    fn new(id: &'static str, phase: ExecutionPhase, elevated: bool) -> Self {
+        Self {
+            inner: FakeProvider::new(id, phase, elevated),
+        }
+    }
+}
+
+impl Provider for ReversibleFakeProvider {
+    fn id(&self) -> &'static str {
+        self.inner.id()
+    }
+
+    fn phase(&self) -> ExecutionPhase {
+        self.inner.phase()
+    }
+
+    fn requires_elevation(&self, action: &PlannedActionKind, resource: &DesiredResource) -> bool {
+        self.inner.requires_elevation(action, resource)
+    }
+
+    fn prune_requires_elevation(&self, entry: &LocalStateEntry) -> bool {
+        self.inner.prune_requires_elevation(entry)
+    }
+
+    fn can_prune_pre_existing(&self, entry: &LocalStateEntry) -> bool {
+        entry
+            .metadata
+            .get("prior_modified")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+    }
+
+    fn inspect(
+        &self,
+        ctx: &ProviderContext<'_>,
+        resource: &DesiredResource,
+        local_state_entry: Option<&LocalStateEntry>,
+    ) -> dmc_core::Result<InspectState> {
+        self.inner.inspect(ctx, resource, local_state_entry)
+    }
+
+    fn plan(
+        &self,
+        ctx: &ProviderContext<'_>,
+        resource: &DesiredResource,
+        local_state_entry: Option<&LocalStateEntry>,
+        observed: &InspectState,
+    ) -> dmc_core::Result<PlannedAction> {
+        self.inner.plan(ctx, resource, local_state_entry, observed)
+    }
+
+    fn apply(
+        &self,
+        ctx: &ProviderContext<'_>,
+        resource: &DesiredResource,
+        action: &PlannedAction,
+        local_state_entry: Option<&LocalStateEntry>,
+    ) -> dmc_core::Result<ApplyOutcome> {
+        self.inner.apply(ctx, resource, action, local_state_entry)
+    }
+
+    fn prune(
+        &self,
+        ctx: &ProviderContext<'_>,
+        entry: &LocalStateEntry,
+    ) -> dmc_core::Result<ApplyOutcome> {
+        self.inner.prune(ctx, entry)
+    }
+}
+
+#[test]
+fn destroy_plan_orders_reverse_deps_nested_dirs_and_respects_provenance() {
+    let tmp = TempDir::new().unwrap();
+    let state_path = tmp.path().join("state.json");
+
+    let pacman = FakeProvider::new("pacman", ExecutionPhase::Packages, true);
+    let dotfile = FakeProvider::new("dotfile", ExecutionPhase::Dotfiles, false);
+    let dir = FakeProvider::new("directory", ExecutionPhase::DirectoriesAndRepos, false);
+    let task = FakeProvider::new("task", ExecutionPhase::OsSettings, false);
+    let os_env = ReversibleFakeProvider::new("os-env", ExecutionPhase::OsSettings, false);
+
+    pacman.live.lock().unwrap().insert("ripgrep".into());
+    pacman.live.lock().unwrap().insert("git".into());
+    dotfile.live.lock().unwrap().insert(".bashrc".into());
+    dir.live.lock().unwrap().insert("projects".into());
+    dir.live.lock().unwrap().insert("projects/rust".into());
+    dir.live.lock().unwrap().insert("projects/rust/app".into());
+    task.live.lock().unwrap().insert("custom".into());
+    os_env
+        .inner
+        .live
+        .lock()
+        .unwrap()
+        .insert("user:EDITOR".into());
+
+    let mut local_state = LocalState {
+        machine_id: Some("dev".into()),
+        last_repo_commit: Some("abc1234".into()),
+        last_sync_at: Some(chrono::Utc::now()),
+        ..LocalState::default()
+    };
+    local_state.record(LocalStateEntry::new(
+        "pacman",
+        "ripgrep",
+        Provenance::Installed,
+    ));
+    local_state.record(LocalStateEntry::new(
+        "pacman",
+        "git",
+        Provenance::PreExisting,
+    ));
+    local_state.record(LocalStateEntry::new(
+        "dotfile",
+        ".bashrc",
+        Provenance::Installed,
+    ));
+    local_state.record(LocalStateEntry::new(
+        "directory",
+        "projects",
+        Provenance::Installed,
+    ));
+    local_state.record(LocalStateEntry::new(
+        "directory",
+        "projects/rust",
+        Provenance::Installed,
+    ));
+    local_state.record(LocalStateEntry::new(
+        "directory",
+        "projects/rust/app",
+        Provenance::Installed,
+    ));
+    local_state.record(LocalStateEntry::new(
+        "task",
+        "custom",
+        Provenance::Installed,
+    ));
+    let mut env_entry = LocalStateEntry::new("os-env", "user:EDITOR", Provenance::PreExisting);
+    env_entry
+        .metadata
+        .insert("prior_modified".into(), serde_json::Value::Bool(true));
+    local_state.record(env_entry);
+    local_state.save_atomic(&state_path).unwrap();
+
+    let mut providers: BTreeMap<String, Box<dyn Provider>> = BTreeMap::new();
+    providers.insert("pacman".into(), Box::new(pacman.clone()));
+    providers.insert("dotfile".into(), Box::new(dotfile.clone()));
+    providers.insert("directory".into(), Box::new(dir.clone()));
+    providers.insert("task".into(), Box::new(task.clone()));
+    providers.insert("os-env".into(), Box::new(os_env.clone()));
+
+    // Works cleanly with resolved = None (e.g., deleted State Repository).
+    let plan = build_destroy_plan(&local_state, &providers, None, None).unwrap();
+    assert!(plan.hooks.is_empty());
+    assert_eq!(
+        plan.skipped_pre_existing_orphans,
+        vec![ResourceId::new("pacman", "git")]
+    );
+
+    let planned_ids: Vec<String> = plan
+        .items
+        .iter()
+        .map(|i| i.action().resource_id.to_string())
+        .collect();
+    assert_eq!(
+        planned_ids,
+        vec![
+            "task:custom",
+            "os-env:user:EDITOR",
+            "dotfile:.bashrc",
+            "directory:projects/rust/app",
+            "directory:projects/rust",
+            "directory:projects",
+            "pacman:ripgrep",
+        ]
+    );
+    assert_eq!(
+        plan.items[1].action().reason,
+        "restore prior pre-existing state"
+    );
+
+    let facts =
+        MachineFacts::for_validation("dev", Some("linux"), Some("arch"), Some("x86_64"), vec![]);
+    let vars = facts.to_vars_map();
+    let runner = FakeCommandRunner::new();
+    let ctx = ProviderContext {
+        repo_dir: tmp.path(),
+        home_dir: tmp.path(),
+        state_dir: tmp.path(),
+        facts: &facts,
+        vars: &vars,
+        aur_helper: "paru",
+        runner: &runner,
+        secrets: Arc::new(PlaceholderSecretResolver),
+        yes: true,
+        dry_run: false,
+        interactive: false,
+        read_only: false,
+    };
+
+    let elev_opens = Arc::new(Mutex::new(0usize));
+    let elev_requests = Arc::new(Mutex::new(Vec::new()));
+    let shutdown_called = Arc::new(Mutex::new(false));
+    let mut fake_map = BTreeMap::new();
+    fake_map.insert("pacman".to_string(), pacman.clone());
+
+    let report = execute_destroy_plan(
+        &ctx,
+        &plan,
+        &mut local_state,
+        &state_path,
+        &providers,
+        &SyncOptions {
+            machine_id: "dev".into(),
+            dry_run: false,
+            yes: true,
+            only: None,
+            is_elevated: false,
+            repo_commit: None,
+        },
+        || {
+            *elev_opens.lock().unwrap() += 1;
+            Ok(Box::new(FakeElevationSession {
+                requests: Arc::clone(&elev_requests),
+                shutdown_called: Arc::clone(&shutdown_called),
+                providers: fake_map.clone(),
+            }))
+        },
+    )
+    .unwrap();
+
+    assert!(report.is_ok(), "unexpected errors: {:?}", report.errors);
+    assert_eq!(*elev_opens.lock().unwrap(), 1);
+    assert!(*shutdown_called.lock().unwrap());
+    assert_eq!(
+        *elev_requests.lock().unwrap(),
+        vec!["prune:pacman:ripgrep".to_string()]
+    );
+    // Pre-existing `pacman:git` was NEVER uninstalled on the machine, yet was untracked from Local State.
+    assert!(pacman.live.lock().unwrap().contains("git"));
+    assert!(!pacman.live.lock().unwrap().contains("ripgrep"));
+    assert!(dir.live.lock().unwrap().is_empty());
+    assert_eq!(
+        *dir.pruned.lock().unwrap(),
+        vec!["projects/rust/app", "projects/rust", "projects"]
+    );
+    assert!(os_env.inner.live.lock().unwrap().is_empty());
+
+    let reloaded = LocalState::load(&state_path).unwrap();
+    assert!(reloaded.resources.is_empty());
+    assert!(reloaded.last_sync_at.is_none());
+    assert!(reloaded.last_repo_commit.is_none());
+}
+
+#[derive(Clone)]
+struct FailingPruneProvider {
+    id: &'static str,
+    fail_on: String,
+    pruned: Arc<Mutex<Vec<String>>>,
+}
+
+impl Provider for FailingPruneProvider {
+    fn id(&self) -> &'static str {
+        self.id
+    }
+
+    fn phase(&self) -> ExecutionPhase {
+        ExecutionPhase::Dotfiles
+    }
+
+    fn requires_elevation(&self, _action: &PlannedActionKind, _resource: &DesiredResource) -> bool {
+        false
+    }
+
+    fn inspect(
+        &self,
+        _ctx: &ProviderContext<'_>,
+        _resource: &DesiredResource,
+        _local_state_entry: Option<&LocalStateEntry>,
+    ) -> dmc_core::Result<InspectState> {
+        Ok(InspectState::Absent)
+    }
+
+    fn plan(
+        &self,
+        _ctx: &ProviderContext<'_>,
+        resource: &DesiredResource,
+        _local_state_entry: Option<&LocalStateEntry>,
+        _observed: &InspectState,
+    ) -> dmc_core::Result<PlannedAction> {
+        Ok(PlannedAction {
+            resource_id: resource.resource_id(),
+            provider: self.id.to_string(),
+            phase: ExecutionPhase::Dotfiles,
+            kind: PlannedActionKind::Noop,
+            elevated: false,
+            reason: "noop".into(),
+            diff: None,
+            requires_interactive_prompt: false,
+        })
+    }
+
+    fn apply(
+        &self,
+        _ctx: &ProviderContext<'_>,
+        _resource: &DesiredResource,
+        _action: &PlannedAction,
+        _local_state_entry: Option<&LocalStateEntry>,
+    ) -> dmc_core::Result<ApplyOutcome> {
+        Ok(ApplyOutcome::Skipped {
+            message: "unused".into(),
+        })
+    }
+
+    fn prune(
+        &self,
+        _ctx: &ProviderContext<'_>,
+        entry: &LocalStateEntry,
+    ) -> dmc_core::Result<ApplyOutcome> {
+        if entry.id == self.fail_on {
+            return Err(CoreError::Provider {
+                provider: self.id.to_string(),
+                resource_id: entry.resource_id().to_string(),
+                message: "simulated prune failure".into(),
+            });
+        }
+        self.pruned.lock().unwrap().push(entry.id.clone());
+        Ok(ApplyOutcome::Pruned {
+            message: format!("pruned {}", entry.id),
+        })
+    }
+}
+
+#[test]
+fn destroy_continues_past_prune_error_and_aborts_on_declined_elevation() {
+    let tmp = TempDir::new().unwrap();
+    let state_path = tmp.path().join("state.json");
+    let dotfile = FailingPruneProvider {
+        id: "dotfile",
+        fail_on: "a-fails".into(),
+        pruned: Arc::new(Mutex::new(Vec::new())),
+    };
+    let pacman = FakeProvider::new("pacman", ExecutionPhase::Packages, true);
+
+    let mut local_state = LocalState::default();
+    local_state.record(LocalStateEntry::new(
+        "dotfile",
+        "a-fails",
+        Provenance::Installed,
+    ));
+    local_state.record(LocalStateEntry::new(
+        "dotfile",
+        "b-succeeds",
+        Provenance::Installed,
+    ));
+    local_state.record(LocalStateEntry::new(
+        "dotfile",
+        "c-preexisting",
+        Provenance::PreExisting,
+    ));
+    local_state.save_atomic(&state_path).unwrap();
+
+    let mut providers: BTreeMap<String, Box<dyn Provider>> = BTreeMap::new();
+    providers.insert("dotfile".into(), Box::new(dotfile.clone()));
+    providers.insert("pacman".into(), Box::new(pacman.clone()));
+
+    let plan = build_destroy_plan(&local_state, &providers, None, None).unwrap();
+    let facts =
+        MachineFacts::for_validation("dev", Some("linux"), Some("arch"), Some("x86_64"), vec![]);
+    let vars = facts.to_vars_map();
+    let runner = FakeCommandRunner::new();
+    let ctx = ProviderContext {
+        repo_dir: tmp.path(),
+        home_dir: tmp.path(),
+        state_dir: tmp.path(),
+        facts: &facts,
+        vars: &vars,
+        aur_helper: "paru",
+        runner: &runner,
+        secrets: Arc::new(PlaceholderSecretResolver),
+        yes: true,
+        dry_run: false,
+        interactive: false,
+        read_only: false,
+    };
+
+    let report = execute_destroy_plan(
+        &ctx,
+        &plan,
+        &mut local_state,
+        &state_path,
+        &providers,
+        &SyncOptions {
+            machine_id: "dev".into(),
+            yes: true,
+            ..SyncOptions::default()
+        },
+        || Err(CoreError::Elevation("not expected".into())),
+    )
+    .unwrap();
+
+    assert!(!report.is_ok());
+    assert!(!report.aborted);
+    assert_eq!(report.errors.len(), 1);
+    // `b-succeeds` was still pruned despite `a-fails` failing; failed & pre-existing stay tracked.
+    assert_eq!(*dotfile.pruned.lock().unwrap(), vec!["b-succeeds"]);
+    let reloaded = LocalState::load(&state_path).unwrap();
+    assert!(
+        reloaded
+            .get(&ResourceId::new("dotfile", "a-fails"))
+            .is_some()
+    );
+    assert!(
+        reloaded
+            .get(&ResourceId::new("dotfile", "b-succeeds"))
+            .is_none()
+    );
+    assert!(
+        reloaded
+            .get(&ResourceId::new("dotfile", "c-preexisting"))
+            .is_some()
+    );
+
+    // Declined elevation aborts immediately without re-prompting for subsequent elevated items.
+    let mut elev_state = LocalState::default();
+    elev_state.record(LocalStateEntry::new(
+        "pacman",
+        "pkg1",
+        Provenance::Installed,
+    ));
+    elev_state.record(LocalStateEntry::new(
+        "pacman",
+        "pkg2",
+        Provenance::Installed,
+    ));
+    let elev_path = tmp.path().join("elev-state.json");
+    elev_state.save_atomic(&elev_path).unwrap();
+    let elev_plan = build_destroy_plan(&elev_state, &providers, None, None).unwrap();
+    let attempts = Arc::new(Mutex::new(0usize));
+    let elev_report = execute_destroy_plan(
+        &ctx,
+        &elev_plan,
+        &mut elev_state,
+        &elev_path,
+        &providers,
+        &SyncOptions {
+            machine_id: "dev".into(),
+            yes: true,
+            ..SyncOptions::default()
+        },
+        || {
+            *attempts.lock().unwrap() += 1;
+            Err(CoreError::Elevation("user declined".into()))
+        },
+    )
+    .unwrap();
+    assert!(elev_report.aborted);
+    assert_eq!(*attempts.lock().unwrap(), 1);
+}
+
+#[test]
+fn destroy_plan_supports_only_by_provider_group_feature_and_dry_run() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        tmp.path(),
+        "features/base.toml",
+        "always = true\n[packages]\npacman = [\"ripgrep\"]\n",
+    );
+    write_file(
+        tmp.path(),
+        "features/gaming.toml",
+        "[packages]\npacman = [\"steam\"]\n",
+    );
+    write_file(
+        tmp.path(),
+        "machines/m1.toml",
+        "os = \"linux\"\ndistro = \"arch\"\narch = \"x86_64\"\nfeatures = [\"base\", \"gaming\"]\n",
+    );
+    let resolved = resolve_machine_from_repo(tmp.path(), "m1", None, &BTreeMap::new()).unwrap();
+
+    let mut local_state = LocalState::default();
+    local_state.record(LocalStateEntry::new(
+        "pacman",
+        "ripgrep",
+        Provenance::Installed,
+    ));
+    local_state.record(LocalStateEntry::new(
+        "pacman",
+        "steam",
+        Provenance::Installed,
+    ));
+    local_state.record(LocalStateEntry::new(
+        "os-env",
+        "user:FOO",
+        Provenance::Installed,
+    ));
+
+    let pacman = FakeProvider::new("pacman", ExecutionPhase::Packages, true);
+    let os_env = FakeProvider::new("os-env", ExecutionPhase::OsSettings, false);
+    let mut providers: BTreeMap<String, Box<dyn Provider>> = BTreeMap::new();
+    providers.insert("pacman".into(), Box::new(pacman.clone()));
+    providers.insert("os-env".into(), Box::new(os_env.clone()));
+
+    // Filter by Feature name (`gaming`).
+    let gaming_plan =
+        build_destroy_plan(&local_state, &providers, Some(&resolved), Some("gaming")).unwrap();
+    let gaming_ids: Vec<String> = gaming_plan
+        .items
+        .iter()
+        .map(|i| i.action().resource_id.to_string())
+        .collect();
+    assert_eq!(gaming_ids, vec!["pacman:steam"]);
+
+    // Filter by Provider group (`os`).
+    let os_plan = build_destroy_plan(&local_state, &providers, None, Some("os")).unwrap();
+    let os_ids: Vec<String> = os_plan
+        .items
+        .iter()
+        .map(|i| i.action().resource_id.to_string())
+        .collect();
+    assert_eq!(os_ids, vec!["os-env:user:FOO"]);
+
+    // Dry-run never mutates or opens elevation.
+    let facts =
+        MachineFacts::for_validation("m1", Some("linux"), Some("arch"), Some("x86_64"), vec![]);
+    let vars = facts.to_vars_map();
+    let runner = FakeCommandRunner::new();
+    let ctx = ProviderContext {
+        repo_dir: tmp.path(),
+        home_dir: tmp.path(),
+        state_dir: tmp.path(),
+        facts: &facts,
+        vars: &vars,
+        aur_helper: "paru",
+        runner: &runner,
+        secrets: Arc::new(PlaceholderSecretResolver),
+        yes: false,
+        dry_run: true,
+        interactive: false,
+        read_only: true,
+    };
+    let state_path = tmp.path().join("state.json");
+    let dry_report = execute_destroy_plan(
+        &ctx,
+        &gaming_plan,
+        &mut local_state,
+        &state_path,
+        &providers,
+        &SyncOptions {
+            machine_id: "m1".into(),
+            dry_run: true,
+            ..SyncOptions::default()
+        },
+        || panic!("dry-run must never open elevation"),
+    )
+    .unwrap();
+    assert!(dry_report.is_ok());
+    assert_eq!(local_state.resources.len(), 3);
+    assert!(!state_path.exists());
 }

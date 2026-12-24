@@ -148,3 +148,33 @@ assert_matches "$REINIT_OUT" "would run .* init https://example.invalid/dmc-stat
 UPDATE_OUT="$("$DMC" self-update --version 0.2.0 --base-url "http://127.0.0.1:$PORT" --target-exe "$TMP/self-updated-dmc")"
 assert_matches "$UPDATE_OUT" "0.1.0 -> 0.2.0"
 test -x "$TMP/self-updated-dmc"
+
+# Destroy smoke: sync a managed directory + task, destroy (removing resources, repo, and local state), and re-init fresh.
+"$DMC" --repo-dir "$TMP/destroy-repo" --state-dir "$TMP/destroy-state" --machine destroy-smoke init --yes
+cat > "$TMP/destroy-repo/machines/destroy-smoke.toml" <<EOF
+id = "destroy-smoke"
+os = "linux"
+distro = "arch"
+arch = "x86_64"
+features = ["base"]
+[[directories]]
+path = "$TMP/destroy-dir"
+[[tasks]]
+name = "destroy-task"
+check = "test -f $TMP/destroy-task.ok"
+apply = "touch $TMP/destroy-task.ok"
+remove = "rm -f $TMP/destroy-task.ok"
+EOF
+"$DMC" --repo-dir "$TMP/destroy-repo" --state-dir "$TMP/destroy-state" --machine destroy-smoke sync --no-pull --yes
+test -d "$TMP/destroy-dir"
+test -f "$TMP/destroy-task.ok"
+DRY_DESTROY="$("$DMC" --repo-dir "$TMP/destroy-repo" --state-dir "$TMP/destroy-state" destroy --dry-run)"
+assert_matches "$DRY_DESTROY" "delete local State Repository"
+test -d "$TMP/destroy-dir"
+"$DMC" --repo-dir "$TMP/destroy-repo" --state-dir "$TMP/destroy-state" destroy --yes
+test ! -d "$TMP/destroy-dir"
+test ! -f "$TMP/destroy-task.ok"
+test ! -d "$TMP/destroy-repo"
+test ! -d "$TMP/destroy-state"
+"$DMC" --repo-dir "$TMP/destroy-repo" --state-dir "$TMP/destroy-state" --machine destroy-smoke init --yes
+test -f "$TMP/destroy-repo/machines/destroy-smoke.toml"

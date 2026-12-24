@@ -15,7 +15,8 @@ pub mod worker;
 pub use command::{CommandOutput, CommandRunner, CommandSpec, SystemCommandRunner};
 pub use engine::{
     ActionExecutionResult, ElevationSession, HookExecutionResult, PlannedHook, SyncExecutionReport,
-    SyncOptions, SyncPlan, build_plan, execute_hook_local, execute_plan,
+    SyncOptions, SyncPlan, build_destroy_plan, build_plan, execute_destroy_plan,
+    execute_hook_local, execute_plan, is_known_provider_or_group_filter,
 };
 pub use error::{CoreError, Result};
 pub use manifest::{
