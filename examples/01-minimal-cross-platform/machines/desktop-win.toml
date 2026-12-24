@@ -1,0 +1,10 @@
+id = "desktop-win"
+description = "Dual-boot desktop (Windows 11)"
+os = "windows"
+distro = "windows11"
+arch = "x86_64"
+features = ["base"]
+
+[vars]
+# Overrides `editor` from `features/base.toml`
+editor = "code --wait"

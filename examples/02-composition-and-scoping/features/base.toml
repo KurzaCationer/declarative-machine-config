@@ -1,0 +1,39 @@
+description = "Cross-platform baseline with Tier-1 and Tier-2 package providers and scoped overrides"
+always = true
+# Top-level include pulls in child features before this feature's own resources.
+include = ["shell"]
+
+[vars]
+profile_label = "generic"
+arch_tag = "x64"
+
+[packages]
+# Each provider activates only on its matching OS / distro family.
+pacman = ["git", "nano"]
+apt = ["git", "curl"]
+dnf = ["git", "curl"]
+flatpak = ["org.mozilla.firefox"]
+brew = ["git", "ripgrep"]
+
+[[dotfiles]]
+source = "profile.sh.tmpl"
+target = "~/.config/shell/profile.sh"
+
+# Internal platform scopes resolve in specificity order:
+# top-level -> [os.*] -> [distro.*] (distro_like) -> [distro.*] (exact) -> [arch.*]
+[os.linux]
+include = ["linux-tools"]
+
+[os.linux.vars]
+profile_label = "linux"
+
+[distro.arch.vars]
+# Matches both Arch Linux and Arch derivatives via `distro_like = ["arch"]`.
+profile_label = "arch-family"
+
+[distro.cachyos.vars]
+# Exact `distro` beats `distro_like`, so this wins over `[distro.arch]` on CachyOS.
+profile_label = "cachyos"
+
+[arch.aarch64.vars]
+arch_tag = "arm64"

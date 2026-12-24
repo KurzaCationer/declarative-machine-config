@@ -1,0 +1,14 @@
+# Rendered by dmc for machine {{ machine_id }} ({{ os }}/{{ distro }}/{{ arch }})
+# Host: {{ hostname }} | User: {{ username }} | Active features: {{ features | join(", ") }}
+
+[user]
+	name = {{ git_name }}
+	email = {{ git_email }}
+
+[core]
+	editor = {{ editor }}
+{% if os == "windows" %}
+	autocrlf = true
+{% else %}
+	autocrlf = input
+{% endif %}

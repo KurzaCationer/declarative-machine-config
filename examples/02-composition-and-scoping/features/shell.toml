@@ -1,0 +1,7 @@
+# `name` is optional; when set, `dmc validate` verifies it matches the filename/directory.
+name = "shell"
+description = "Shared shell aliases included by base"
+
+[[dotfiles]]
+source = "aliases-default.sh"
+target = "~/.config/shell/aliases.sh"

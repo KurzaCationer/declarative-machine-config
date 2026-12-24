@@ -1,0 +1,10 @@
+id = "work-win"
+description = "Windows 11 machine reading an age passphrase from an environment variable"
+os = "windows"
+distro = "windows11"
+arch = "x86_64"
+features = ["base"]
+
+[secrets]
+# Names the environment variable holding the passphrase (never the passphrase itself).
+age_passphrase_env = "DMC_AGE_PASSPHRASE"

@@ -1,0 +1,6 @@
+id = "dev-arch"
+description = "Arch Linux development workstation"
+os = "linux"
+distro = "arch"
+arch = "x86_64"
+features = ["base", "dev"]

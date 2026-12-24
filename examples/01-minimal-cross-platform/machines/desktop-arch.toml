@@ -1,0 +1,10 @@
+id = "desktop-arch"
+description = "Dual-boot desktop (Arch Linux)"
+os = "linux"
+distro = "arch"
+arch = "x86_64"
+features = ["base"]
+
+[vars]
+# Overrides `git_email` from `features/base.toml`
+git_email = "alex+arch@example.com"

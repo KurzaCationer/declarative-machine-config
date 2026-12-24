@@ -1,0 +1,20 @@
+description = "Hyprland desktop (Arch-family Linux x86_64 only)"
+
+# Use top-level `[when]` only for truly platform-exclusive capabilities.
+[when]
+os = ["linux"]
+distro = ["arch"]
+arch = ["x86_64"]
+
+[packages]
+pacman = ["hyprland"]
+
+[[dotfiles]]
+source = "hyprland.conf"
+target = "~/.config/hypr/hyprland.conf"
+
+[[dotfiles]]
+source = "aliases-hyprland.sh"
+target = "~/.config/shell/aliases.sh"
+# Required when intentionally replacing a unique resource declared by another feature (`shell`).
+override = true

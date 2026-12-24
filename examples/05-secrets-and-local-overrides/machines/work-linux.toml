@@ -1,0 +1,10 @@
+id = "work-linux"
+description = "Arch Linux machine using Proton Pass identity ref and SSH key fallback"
+os = "linux"
+distro = "arch"
+arch = "x86_64"
+features = ["base"]
+
+[secrets]
+age_identity_ref = "pass://Work/dmc-age/identity"
+age_ssh_key = "~/.ssh/id_ed25519"

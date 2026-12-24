@@ -1,0 +1,43 @@
+description = "Baseline demonstrating Proton Pass templates and age-encrypted files"
+always = true
+
+[vars]
+npm_scope = "@example"
+api_endpoint = "https://api.example.com"
+
+# Default secret key references (never plaintext keys or passphrases).
+# Machine `[secrets]` and untracked `<state_dir>/local.toml` overlay non-empty fields on top.
+[secrets]
+age_identity_file = "~/.config/age/keys.txt"
+age_passphrase_ref = "pass://Personal/dmc-age/passphrase"
+
+# Proton Pass lookup inside a MiniJinja template (`dmc validate` dry-renders with placeholders).
+[[dotfiles]]
+source = "npmrc.tmpl"
+target = "~/.npmrc"
+
+# `.age` enables decryption automatically.
+[[dotfiles]]
+source = "api-token.age"
+target = "~/.config/example/api-token"
+
+# `.tmpl.age` decrypts first, then renders the decrypted content with MiniJinja.
+[[dotfiles]]
+source = "service-env.tmpl.age"
+target = "~/.config/example/service.env"
+# Optional per-file key override (local path, SSH key path, or `pass://` URI).
+age_identity = "pass://Personal/dmc-age/identity"
+
+# Explicit `encrypted = true` when the source filename does not end in `.age`.
+[[dotfiles]]
+source = "private-cert.enc"
+target = "~/.config/example/client.crt"
+encrypted = true
+template = false
+
+# Encrypted `/etc` file (Linux only; auto-filtered on Windows).
+[[os_settings.etc_files]]
+source = "wireguard.conf.age"
+target = "/etc/wireguard/wg0.conf"
+mode = "0600"
+age_identity = "~/.config/age/keys.txt"
