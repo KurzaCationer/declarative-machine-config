@@ -23,6 +23,10 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # Tests inherit dev. Keep assertions and overflow checks, skip debug symbols.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
 jobs:
   stack-gate:
     uses: ./.github/workflows/_stack-ci-gate.yml
@@ -33,7 +37,9 @@ jobs:
       bottom-n: 1
       run-top: true
       force-run-label: run-ci
-      settle-wait-seconds: 25
+      # Allow one metadata refresh on open. Late links safely run extra CI.
+      settle-wait-seconds: 5
+      skip-docs-only: true
 
   archlinux:
     name: Arch Linux (tests + smoke)
@@ -43,53 +49,62 @@ jobs:
     container: archlinux:latest
     steps:
       - name: Install toolchain and git
-        run: pacman -Syu --noconfirm rust git sudo base-devel python
+        run: pacman -Syu --needed --noconfirm rust git sudo base-devel python
 
       - uses: actions/checkout@v4
 
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-bin: false
 
       - name: Check formatting
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test release scripts
         run: python3 .github/scripts/test_release_scripts.py
 
       - name: Run Layers 1–3 tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Layer 4 smoke test (Arch)
         run: bash .github/scripts/smoke-arch.sh
 
   windows:
-    name: Windows 11 (tests + smoke)
+    name: Windows 11 (${{ matrix.suite == 'lint' && 'lint' || 'tests + smoke' }})
     needs: stack-gate
     if: ${{ !cancelled() && needs.stack-gate.outputs.should-run != 'false' }}
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [lint, tests]
     steps:
       - uses: actions/checkout@v4
 
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-bin: false
+          shared-key: windows-${{ matrix.suite }}
 
       - name: Check formatting
+        if: matrix.suite == 'lint'
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        if: matrix.suite == 'lint'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run Layers 1–3 tests
-        run: cargo test --workspace
+        if: matrix.suite == 'tests'
+        run: cargo test --workspace --locked
 
       - name: Layer 4 smoke test (Windows)
+        if: matrix.suite == 'tests'
         shell: pwsh
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File .github/scripts/smoke-windows.ps1
+        run: ./.github/scripts/smoke-windows.ps1
 
   ci-required:
     name: CI Required
@@ -109,7 +124,7 @@ jobs:
             const reason = gate?.outputs?.reason || 'unknown';
             const jobEntries = Object.entries(needs).filter(([name]) => name !== 'stack-gate');
 
-            // Mid-stack PR intentionally skipped by the stack gate.
+            // The gate can skip middle layers and verified documentation-only PRs.
             if (shouldRun === 'false') {
               core.info(`CI skipped by stack gate (${reason}). Marking required check as passing.`);
               return;

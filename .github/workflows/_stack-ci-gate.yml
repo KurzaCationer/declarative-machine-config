@@ -34,10 +34,14 @@ on:
         required: false
         default: true
       force-run-label:
-        description: "PR label that forces CI to run on a mid-stack PR. Set to empty string to disable."
+        description: "PR label that forces all checks to run. Set to empty string to disable."
         type: string
         required: false
         default: "run-ci"
+      skip-docs-only:
+        description: "Skip platform jobs for documentation-only PRs targeting the default branch."
+        type: boolean
+        default: false
       settle-wait-seconds:
         description: "Max seconds to poll on opened/reopened PRs targeting a non-default branch while `gh stack submit` links stack metadata. Set to 0 to disable."
         type: number
@@ -50,7 +54,7 @@ on:
         default: ""
     outputs:
       should-run:
-        description: "'true' if CI jobs should execute; 'false' if mid-stack PR should skip."
+        description: "'false' only for an intentional skip. See reason for details."
         value: ${{ jobs.evaluate.outputs.should-run }}
       reason:
         description: "Human- and machine-readable reason for the gate decision."
@@ -84,6 +88,7 @@ jobs:
           INPUT_BOTTOM_N: ${{ inputs.bottom-n }}
           INPUT_RUN_TOP: ${{ inputs.run-top }}
           INPUT_FORCE_RUN_LABEL: ${{ inputs.force-run-label }}
+          INPUT_SKIP_DOCS_ONLY: ${{ inputs.skip-docs-only }}
           INPUT_SETTLE_WAIT_SECONDS: ${{ inputs.settle-wait-seconds }}
           INPUT_DEFAULT_BRANCH: ${{ inputs.default-branch }}
         with:
@@ -104,7 +109,7 @@ jobs:
 
               try {
                 const rows = [
-                  ['Decision', shouldRun ? 'RUN CI' : 'SKIP CI (mid-stack)'],
+                  ['Decision', shouldRun ? 'RUN CI' : 'SKIP CI'],
                   ['Reason', `\`${reason}\``],
                   ['PR', prNumber ? `#${prNumber}` : 'n/a'],
                   ['Stack Position', position && size ? `${position} / ${size}` : 'not in a stack'],
@@ -188,6 +193,22 @@ jobs:
                 Array.isArray(prData?.labels) &&
                 prData.labels.some((label) => label?.name === forceRunLabel);
 
+              const docsOnly = async () => {
+                if (process.env.INPUT_SKIP_DOCS_ONLY !== 'true') return false;
+                if (payloadPr.base.ref !== defaultBranch || pr.head.sha !== payloadPr.head.sha ||
+                    pr.base.sha !== payloadPr.base.sha) return false;
+
+                // Compare immutable SHAs. Reject truncated lists and renames out of code paths.
+                if (!(pr.changed_files > 0 && pr.changed_files < 300)) return false;
+                const { data: { files } } = await github.rest.repos.compareCommitsWithBasehead({
+                  owner, repo, basehead: `${payloadPr.base.sha}...${payloadPr.head.sha}`,
+                });
+                const isDoc = path => ['README.md', 'GLOSSARY.md', 'AGENTS.md'].includes(path) ||
+                  (path.startsWith('docs/') && path.endsWith('.md'));
+                return files?.length === pr.changed_files && files.every(file =>
+                  isDoc(file.filename) && (file.status !== 'renamed' || isDoc(file.previous_filename)));
+              };
+
               if (hasForceLabel(pr)) {
                 const stack = extractStack(pr, payloadPr);
                 await emit({
@@ -200,9 +221,13 @@ jobs:
                 return;
               }
 
-              // 3. Zero-latency fast path for standalone PRs and bottom-of-stack PRs targeting the default branch.
+              // 3. Never skip a stacked diff based on just one layer's files.
               if (pr.base?.ref === defaultBranch && bottomN >= 1) {
                 const stack = extractStack(pr, payloadPr);
+                if (!stack && await docsOnly()) {
+                  await emit({ shouldRun: false, reason: 'docs-only', prNumber });
+                  return;
+                }
                 await emit({
                   shouldRun: true,
                   reason: stack ? `bottom-of-stack (${stack.position}/${stack.size})` : 'targets-default-branch',
