@@ -1,5 +1,6 @@
 mod auth;
 mod capture_cmd;
+mod destroy_cmd;
 mod feature_cmd;
 mod git_ops;
 mod init_cmd;
@@ -99,6 +100,21 @@ enum Commands {
         /// Restrict sync to a single provider or feature name.
         #[arg(long)]
         only: Option<String>,
+    },
+    /// Uninstall/unsync managed Resources and delete the local State Repository to start fresh.
+    Destroy {
+        /// Show planned removals and restorations without modifying the Machine or elevating.
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip confirmation prompts and pass non-interactive flags where appropriate.
+        #[arg(long)]
+        yes: bool,
+        /// Restrict destroy to a single provider or feature name (keeps State Repository and local config).
+        #[arg(long)]
+        only: Option<String>,
+        /// Preserve the local State Repository checkout instead of deleting it.
+        #[arg(long)]
+        keep_repo: bool,
     },
     /// Show full planned actions and unified file diffs without applying.
     Diff {
@@ -262,6 +278,7 @@ fn main() {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     let explicit_machine = cli.machine.clone();
+    let state_dir_overridden = cli.state_dir.is_some();
     let (home_dir, state_dir, repo_dir, configured_machine) =
         resolve_paths(cli.repo_dir, cli.state_dir, cli.machine)?;
     let runner = SystemCommandRunner::default();
@@ -431,6 +448,26 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
+        Commands::Destroy {
+            dry_run,
+            yes,
+            only,
+            keep_repo,
+        } => destroy_cmd::cmd_destroy(
+            &runner,
+            &repo_dir,
+            &home_dir,
+            &state_dir,
+            &destroy_cmd::DestroyOptions {
+                dry_run,
+                yes,
+                only: only.as_deref(),
+                keep_repo,
+                interactive,
+                state_dir_overridden,
+                configured_machine: configured_machine.as_deref(),
+            },
+        ),
         Commands::Diff { only } => {
             let machine_id = require_machine_id(configured_machine)?;
             cmd_diff(
@@ -1272,7 +1309,7 @@ fn print_plan(plan: &SyncPlan) {
     }
 }
 
-fn confirm_prompt(question: &str) -> Result<bool> {
+pub(crate) fn confirm_prompt(question: &str) -> Result<bool> {
     eprint!("{question} [y/N]: ");
     io::stderr().flush()?;
     let mut line = String::new();
@@ -1355,5 +1392,33 @@ mod tests {
         assert!(
             Cli::try_parse_from(["dmc", "self-update", "--nightly", "--version", "0.1.0"]).is_err()
         );
+    }
+
+    #[test]
+    fn parses_destroy_command_flags() {
+        let cli = Cli::try_parse_from([
+            "dmc",
+            "destroy",
+            "--dry-run",
+            "--yes",
+            "--keep-repo",
+            "--only",
+            "dotfile",
+        ])
+        .expect("destroy flags should parse");
+        match cli.command {
+            Commands::Destroy {
+                dry_run,
+                yes,
+                only,
+                keep_repo,
+            } => {
+                assert!(dry_run);
+                assert!(yes);
+                assert!(keep_repo);
+                assert_eq!(only.as_deref(), Some("dotfile"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

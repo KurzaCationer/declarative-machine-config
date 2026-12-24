@@ -34,6 +34,8 @@ pub struct MonitorState {
     pub paused_at: Option<DateTime<Utc>>,
     #[serde(default = "default_interval")]
     pub check_interval_minutes: u32,
+    #[serde(default)]
+    pub autostart_installed: bool,
 }
 
 fn default_interval() -> u32 {
@@ -46,6 +48,7 @@ impl Default for MonitorState {
             paused: false,
             paused_at: None,
             check_interval_minutes: DEFAULT_CHECK_INTERVAL_MINUTES,
+            autostart_installed: false,
         }
     }
 }
@@ -905,9 +908,70 @@ pub fn install_scheduler_with_backend(
 
     let mut mstate = MonitorState::load(state_dir, Some(spec.interval_minutes))?;
     mstate.check_interval_minutes = spec.interval_minutes;
+    mstate.autostart_installed = true;
     mstate.save_atomic(state_dir)?;
 
     Ok(actions)
+}
+
+/// Returns true if OS tray autostart appears installed for this `dmc` installation.
+///
+/// When `state_dir_overridden` is true (e.g. isolated tests using `--state-dir` / `DMC_STATE_DIR`),
+/// only local markers inside `state_dir` are checked so host-global Startup/systemd entries are
+/// never touched unless explicitly installed for that state directory.
+pub fn is_autostart_present(home_dir: &Path, state_dir: &Path, state_dir_overridden: bool) -> bool {
+    let Ok(target) = SchedulerTarget::host_default() else {
+        return false;
+    };
+    let win_startup = default_windows_startup();
+    is_autostart_present_with_backend(
+        home_dir,
+        state_dir,
+        target,
+        win_startup.as_ref(),
+        state_dir_overridden,
+    )
+}
+
+pub fn is_autostart_present_with_backend(
+    home_dir: &Path,
+    state_dir: &Path,
+    target: SchedulerTarget,
+    win_startup: &dyn WindowsStartupBackend,
+    state_dir_overridden: bool,
+) -> bool {
+    if MonitorState::load(state_dir, None)
+        .ok()
+        .is_some_and(|m| m.autostart_installed)
+    {
+        return true;
+    }
+    let sched_dir = state_dir.join("scheduler");
+    if LEGACY_WINDOWS_SCHEDULER_XMLS
+        .iter()
+        .any(|name| sched_dir.join(name).exists())
+    {
+        return true;
+    }
+    if state_dir_overridden {
+        return false;
+    }
+    match target {
+        SchedulerTarget::Linux => {
+            let systemd_dir = home_dir.join(".config").join("systemd").join("user");
+            systemd_dir.join(SYSTEMD_SERVICE_NAME).exists()
+                || systemd_dir.join(SYSTEMD_TIMER_NAME).exists()
+                || home_dir
+                    .join(".config")
+                    .join("autostart")
+                    .join(XDG_AUTOSTART_NAME)
+                    .exists()
+        }
+        SchedulerTarget::Windows => win_startup
+            .shortcut_path()
+            .ok()
+            .is_some_and(|path| path.exists()),
+    }
 }
 
 pub fn uninstall_scheduler(
@@ -987,6 +1051,12 @@ pub fn uninstall_scheduler_with_backend(
                 );
             }
         }
+    }
+    if MonitorState::path(state_dir).exists()
+        && let Ok(mut mstate) = MonitorState::load(state_dir, None)
+    {
+        mstate.autostart_installed = false;
+        let _ = mstate.save_atomic(state_dir);
     }
     Ok(actions)
 }
@@ -1222,5 +1292,86 @@ mod tests {
         assert!(backend.remove_shortcut(&shortcut).unwrap());
         assert!(!shortcut.exists());
         assert!(!backend.remove_shortcut(&shortcut).unwrap());
+    }
+
+    #[test]
+    fn autostart_presence_isolates_overridden_state_dirs_and_tracks_install_flag() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let state = tmp.path().join("state");
+        let shortcut = tmp.path().join("Startup").join(WINDOWS_SHORTCUT_NAME);
+        let startup = FakeWindowsStartup {
+            path: shortcut.clone(),
+        };
+        let runner = FakeCommandRunner::new();
+
+        // Pre-existing host shortcut is detected when state_dir is NOT overridden,
+        // but ignored when state_dir IS overridden (e.g. isolated temp state dir in tests).
+        std::fs::create_dir_all(shortcut.parent().unwrap()).unwrap();
+        std::fs::write(&shortcut, b"lnk").unwrap();
+        assert!(is_autostart_present_with_backend(
+            &home,
+            &state,
+            SchedulerTarget::Windows,
+            &startup,
+            false
+        ));
+        assert!(!is_autostart_present_with_backend(
+            &home,
+            &state,
+            SchedulerTarget::Windows,
+            &startup,
+            true
+        ));
+
+        // Installing sets `autostart_installed = true`, so even overridden state_dir detects it.
+        let spec = SchedulerSpec {
+            exe_path: PathBuf::from(r"C:\bin\dmc.exe"),
+            repo_dir: None,
+            state_dir: Some(state.clone()),
+            machine_id: None,
+            interval_minutes: 15,
+        };
+        install_scheduler_with_backend(
+            &runner,
+            &home,
+            &state,
+            SchedulerTarget::Windows,
+            &spec,
+            &startup,
+            false,
+        )
+        .unwrap();
+        assert!(is_autostart_present_with_backend(
+            &home,
+            &state,
+            SchedulerTarget::Windows,
+            &startup,
+            true
+        ));
+
+        // Uninstalling clears `autostart_installed` and removes the shortcut.
+        uninstall_scheduler_with_backend(
+            &runner,
+            &home,
+            &state,
+            SchedulerTarget::Windows,
+            &startup,
+        )
+        .unwrap();
+        assert!(!is_autostart_present_with_backend(
+            &home,
+            &state,
+            SchedulerTarget::Windows,
+            &startup,
+            true
+        ));
+        assert!(!is_autostart_present_with_backend(
+            &home,
+            &state,
+            SchedulerTarget::Windows,
+            &startup,
+            false
+        ));
     }
 }

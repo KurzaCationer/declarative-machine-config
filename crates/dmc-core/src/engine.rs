@@ -199,7 +199,7 @@ pub fn build_plan(
     }
 
     // Reverse dependency order for pruning across Phases 1..=5.
-    prunes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    prunes.sort_by(|a, b| compare_prune_entries(&a.2, &b.2));
     for (_, _, local_state_entry, action) in prunes {
         plan.items.push(PlanItem::Prune {
             local_state_entry,
@@ -229,9 +229,7 @@ pub fn build_plan(
                         local_state_entry: eb,
                         ..
                     },
-                ) => prune_priority(&ea.provider)
-                    .cmp(&prune_priority(&eb.provider))
-                    .then_with(|| ea.resource_id().cmp(&eb.resource_id())),
+                ) => compare_prune_entries(ea, eb),
                 _ => std::cmp::Ordering::Equal,
             })
     });
@@ -262,6 +260,117 @@ pub fn build_plan(
     }
 
     Ok(plan)
+}
+
+/// Returns true if `filter` names a registered Provider or built-in Provider group alias.
+pub fn is_known_provider_or_group_filter(
+    filter: &str,
+    providers: &BTreeMap<String, Box<dyn Provider>>,
+) -> bool {
+    providers.contains_key(filter) || matches!(filter, "scoop" | "rustup" | "os")
+}
+
+/// Build a deterministic teardown plan that removes all dmc-installed Resources and restores
+/// modified reversible OS settings recorded in Local State, in reverse dependency order.
+///
+/// Safety invariants (ADR 0002):
+/// - Unmodified `PreExisting` resources are NEVER scheduled for deletion/uninstall; they are
+///   recorded in `plan.skipped_pre_existing_orphans` so they remain untouched on the Machine
+///   and can be untracked once destroy completes.
+/// - Works even when the State Repository is absent (`resolved: None`); when `resolved` is
+///   present, `--only` may also target a Feature name.
+/// - Leaves `plan.hooks` empty so Sync `on_change` Hooks are never fired during teardown.
+pub fn build_destroy_plan(
+    local_state: &LocalState,
+    providers: &BTreeMap<String, Box<dyn Provider>>,
+    resolved: Option<&ResolvedMachine>,
+    only: Option<&str>,
+) -> Result<SyncPlan> {
+    let mut plan = SyncPlan::default();
+    let feature_matched_ids: BTreeSet<ResourceId> = match (only, resolved) {
+        (Some(filter), Some(res)) => res
+            .resources
+            .iter()
+            .filter(|r| r.matches_only_filter(filter))
+            .map(|r| r.resource_id())
+            .collect(),
+        _ => BTreeSet::new(),
+    };
+
+    let mut prunes: Vec<(LocalStateEntry, PlannedAction)> = Vec::new();
+    for (id, entry) in &local_state.resources {
+        if let Some(filter) = only
+            && !entry_matches_only_filter(entry, filter)
+            && !feature_matched_ids.contains(id)
+        {
+            continue;
+        }
+        let Some(provider) = providers.get(&entry.provider) else {
+            continue;
+        };
+
+        match entry.provenance {
+            Provenance::PreExisting if !provider.can_prune_pre_existing(entry) => {
+                // Never uninstall or delete unmodified pre-existing resources!
+                plan.skipped_pre_existing_orphans.push(id.clone());
+            }
+            Provenance::Installed | Provenance::PreExisting => {
+                let mut action = provider.plan_prune(entry);
+                action.reason = destroy_action_reason(entry);
+                prunes.push((entry.clone(), action));
+            }
+        }
+    }
+
+    prunes.sort_by(|a, b| compare_prune_entries(&a.0, &b.0));
+    for (local_state_entry, action) in prunes {
+        plan.items.push(PlanItem::Prune {
+            local_state_entry,
+            action,
+        });
+    }
+
+    Ok(plan)
+}
+
+fn destroy_action_reason(entry: &LocalStateEntry) -> String {
+    if entry.provenance == Provenance::PreExisting {
+        return "restore prior pre-existing state".to_string();
+    }
+    match entry.provider.as_str() {
+        "git-repo" => "untrack git repository (local checkout preserved)".to_string(),
+        "directory" => "remove managed directory (only if empty)".to_string(),
+        "task" => {
+            let has_remove = entry
+                .metadata
+                .get("remove")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            if has_remove {
+                "run task remove command".to_string()
+            } else {
+                "untrack task (no remove command declared)".to_string()
+            }
+        }
+        _ => "remove dmc-installed resource".to_string(),
+    }
+}
+
+fn compare_prune_entries(a: &LocalStateEntry, b: &LocalStateEntry) -> std::cmp::Ordering {
+    prune_priority(&a.provider)
+        .cmp(&prune_priority(&b.provider))
+        .then_with(|| {
+            if a.provider == "directory" && b.provider == "directory" {
+                let depth_a = a.id.split('/').filter(|s| !s.is_empty()).count();
+                let depth_b = b.id.split('/').filter(|s| !s.is_empty()).count();
+                depth_b
+                    .cmp(&depth_a)
+                    .then_with(|| b.id.len().cmp(&a.id.len()))
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .then_with(|| a.resource_id().cmp(&b.resource_id()))
 }
 
 fn entry_matches_only_filter(entry: &LocalStateEntry, filter: &str) -> bool {
@@ -555,6 +664,137 @@ where
             local_state.last_repo_commit = Some(commit.clone());
         }
         local_state.save_atomic(state_path)?;
+    }
+
+    Ok(report)
+}
+
+/// Execute a teardown plan created by `build_destroy_plan`, persisting `state.json` atomically
+/// after each individual pruned Resource.
+///
+/// - Privileged prunes share a single lazily opened `ElevationSession`.
+/// - If acquiring elevation fails (e.g. declined `sudo`/UAC), execution aborts immediately.
+/// - If an individual Provider prune returns an error, the failure is recorded, the entry stays
+///   in `local_state`, and remaining prunes still proceed so one stuck package does not block
+///   the rest of teardown.
+/// - On clean completion (`report.is_ok()`), unmodified `PreExisting` entries are untracked from
+///   `local_state` while remaining untouched on the Machine.
+pub fn execute_destroy_plan<F>(
+    ctx: &ProviderContext<'_>,
+    plan: &SyncPlan,
+    local_state: &mut LocalState,
+    state_path: &Path,
+    providers: &BTreeMap<String, Box<dyn Provider>>,
+    options: &SyncOptions,
+    mut open_elevation: F,
+) -> Result<SyncExecutionReport>
+where
+    F: FnMut() -> Result<Box<dyn ElevationSession>>,
+{
+    let mut report = SyncExecutionReport::default();
+    let mut elevation: Option<Box<dyn ElevationSession>> = None;
+
+    for item in &plan.items {
+        let action = item.action();
+        if action.kind == PlannedActionKind::Noop || action.kind == PlannedActionKind::Skip {
+            continue;
+        }
+
+        if options.dry_run {
+            report.results.push(ActionExecutionResult {
+                resource_id: action.resource_id.clone(),
+                provider: action.provider.clone(),
+                kind: action.kind,
+                elevated: action.elevated,
+                outcome: ApplyOutcome::Skipped {
+                    message: format!("dry-run: {} {}", action.kind.symbol(), action.resource_id),
+                },
+            });
+            continue;
+        }
+
+        let outcome_result = if action.elevated && !options.is_elevated && action.kind.is_mutating()
+        {
+            if elevation.is_none() {
+                match open_elevation() {
+                    Ok(sess) => elevation = Some(sess),
+                    Err(err) => {
+                        report.errors.push(format!(
+                            "failed to acquire elevated session for {}: {err}",
+                            action.resource_id
+                        ));
+                        report.aborted = true;
+                        break;
+                    }
+                }
+            }
+            let PlanItem::Prune {
+                local_state_entry, ..
+            } = item
+            else {
+                continue;
+            };
+            let req = WorkerRequest::Prune {
+                local_state_entry: Box::new(local_state_entry.clone()),
+                yes: options.yes,
+            };
+            match elevation.as_mut().unwrap().execute(&req) {
+                Ok(WorkerResponse::Completed { outcome }) => Ok(*outcome),
+                Ok(WorkerResponse::Error { message }) => Err(CoreError::Elevation(message)),
+                Ok(WorkerResponse::Ack) => Err(CoreError::Elevation(
+                    "unexpected Ack response from elevated worker".to_string(),
+                )),
+                Err(err) => Err(err),
+            }
+        } else {
+            execute_local_item(ctx, item, providers)
+        };
+
+        match outcome_result {
+            Ok(outcome) => {
+                if matches!(&outcome, ApplyOutcome::Pruned { .. }) {
+                    local_state.remove_and_save(state_path, &action.resource_id)?;
+                }
+                report.results.push(ActionExecutionResult {
+                    resource_id: action.resource_id.clone(),
+                    provider: action.provider.clone(),
+                    kind: action.kind,
+                    elevated: action.elevated,
+                    outcome,
+                });
+            }
+            Err(err) => {
+                report.errors.push(format!("{}: {err}", action.resource_id));
+            }
+        }
+    }
+
+    if let Some(mut sess) = elevation {
+        let _ = sess.shutdown();
+    }
+
+    if !options.dry_run && report.is_ok() {
+        for id in &plan.skipped_pre_existing_orphans {
+            if local_state.resources.remove(id).is_some() {
+                report.results.push(ActionExecutionResult {
+                    resource_id: id.clone(),
+                    provider: id.provider().to_string(),
+                    kind: PlannedActionKind::Skip,
+                    elevated: false,
+                    outcome: ApplyOutcome::Unchanged {
+                        entry: None,
+                        message: format!("untracked pre-existing {id} (preserved on machine)"),
+                    },
+                });
+            }
+        }
+        if local_state.resources.is_empty() {
+            local_state.last_sync_at = None;
+            local_state.last_repo_commit = None;
+        }
+        if state_path.exists() || !local_state.resources.is_empty() {
+            local_state.save_atomic(state_path)?;
+        }
     }
 
     Ok(report)
