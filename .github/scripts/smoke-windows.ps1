@@ -1,7 +1,12 @@
+param([switch]$SkipBuild)
+
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-cargo build --bin dmc
+if (-not $SkipBuild) {
+  cargo build --bin dmc
+  if ($LASTEXITCODE -ne 0) { throw "Failed to build dmc" }
+}
 $dmc = Join-Path $PWD 'target\debug\dmc.exe'
 $tmp = New-Item -ItemType Directory -Path (Join-Path $env:TEMP "dmc-smoke-$([guid]::NewGuid())")
 try {

@@ -73,7 +73,7 @@ permissions:
 jobs:
   evaluate:
     name: Stack CI Gate
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     outputs:
       should-run: ${{ steps.gate.outputs.should-run }}
       reason: ${{ steps.gate.outputs.reason }}
@@ -244,6 +244,7 @@ jobs:
               let stack = extractStack(pr, payloadPr);
               const needsSettle =
                 settleWaitSeconds > 0 &&
+                (process.env.GITHUB_RUN_ATTEMPT || '1') === '1' &&
                 (action === 'opened' || action === 'reopened') &&
                 pr.base?.ref !== defaultBranch &&
                 !isMiddleStack(stack);
