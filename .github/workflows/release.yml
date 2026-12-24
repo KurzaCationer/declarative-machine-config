@@ -1,6 +1,12 @@
 name: Release
+run-name: ${{ inputs.channel == 'stable' && 'Stable' || 'Nightly' }} release · ${{ github.event.workflow_run.head_sha || github.sha }}
 
 on:
+  # Build alongside CI, including on reruns. Only publish after that run succeeds.
+  workflow_run:
+    workflows: [CI]
+    branches: [main]
+    types: [in_progress]
   workflow_dispatch:
     inputs:
       channel:
@@ -10,29 +16,24 @@ on:
           - stable
           - nightly
         default: stable
-  workflow_call:
-    inputs:
-      channel:
-        description: Release channel to publish
-        type: string
-        required: false
-        default: stable
-      ref:
-        description: Git ref or SHA to release
-        type: string
-        required: false
-        default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: release-${{ inputs.channel || 'stable' }}
+  # A skipped non-push run must not displace a pending nightly.
+  group: release-${{ inputs.channel || (github.event.workflow_run.event == 'push' && 'nightly') || github.run_id }}
   cancel-in-progress: false
 
 jobs:
   prepare:
     name: Resolve version
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow.path == '.github/workflows/ci.yml')
     runs-on: ubuntu-latest
     outputs:
       should_release: ${{ steps.resolve.outputs.should_release }}
@@ -44,15 +45,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
           fetch-tags: true
 
       - name: Resolve version from conventional commits
         id: resolve
         env:
-          CHANNEL: ${{ inputs.channel || 'stable' }}
-          TARGET_REF: ${{ inputs.ref || github.sha }}
+          CHANNEL: ${{ inputs.channel || 'nightly' }}
+          TARGET_REF: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
           python3 .github/scripts/resolve_version.py \
             --channel "$CHANNEL" \
@@ -82,18 +83,17 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.sha }}
 
+      # Both targets are native. Restore using the committed workspace and lockfile
+      # before the per-release version changes the package metadata.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.target }}
+
       - name: Patch workspace version
         shell: bash
         env:
           TARGET_VERSION: ${{ needs.prepare.outputs.version }}
         run: ${{ matrix.python }} .github/scripts/patch_cargo_version.py "$TARGET_VERSION"
-
-      - name: Install Rust target
-        run: rustup target add ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: release-${{ matrix.target }}
 
       - name: Build release binary
         run: cargo build --release --bin dmc --target ${{ matrix.target }}
@@ -113,8 +113,36 @@ jobs:
     name: Tag and publish release
     needs: [prepare, build]
     if: needs.prepare.outputs.should_release == 'true'
+    permissions:
+      actions: read
+      contents: write
     runs-on: ubuntu-latest
     steps:
+      - name: Require successful CI for this nightly
+        if: github.event_name == 'workflow_run'
+        uses: actions/github-script@v9
+        timeout-minutes: 30
+        env:
+          RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
+        with:
+          retries: 3
+          script: |
+            const trigger = context.payload.workflow_run;
+            core.info(`Checking ${trigger.html_url} (attempt ${trigger.run_attempt})`);
+            while (true) {
+              const { data: run } = await github.rest.actions.getWorkflowRun({
+                ...context.repo, run_id: trigger.id,
+              });
+              if (run.head_sha !== process.env.RELEASE_SHA || run.run_attempt !== trigger.run_attempt) {
+                return core.setFailed('CI commit or attempt changed. Refusing to publish.');
+              }
+              if (run.status === 'completed') {
+                if (run.conclusion !== 'success') core.setFailed(`CI concluded with ${run.conclusion}.`);
+                return;
+              }
+              await new Promise(resolve => setTimeout(resolve, 10000));
+            }
+
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.sha }}

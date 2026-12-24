@@ -139,14 +139,3 @@ jobs:
             }
 
             core.info(`All ${jobEntries.length} CI jobs succeeded (${reason}).`);
-
-  nightly:
-    name: Nightly release
-    needs: [archlinux, windows]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    permissions:
-      contents: write
-    uses: ./.github/workflows/release.yml
-    with:
-      channel: nightly
-      ref: ${{ github.sha }}
