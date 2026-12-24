@@ -18,7 +18,7 @@ fn tc(provider: ToolchainProviderKind, id: &str, toolchain: Option<&str>) -> Des
         provider,
         id: id.into(),
         toolchain: toolchain.map(str::to_string),
-        origins: vec![ResourceOrigin::Profile("dev".into())],
+        origins: vec![ResourceOrigin::Feature("dev".into())],
     })
 }
 

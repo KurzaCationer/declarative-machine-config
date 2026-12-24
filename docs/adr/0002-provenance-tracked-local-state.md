@@ -5,9 +5,9 @@ Every managed **Machine** maintains **Local State** recording each tracked **Res
 ## Considered Options
 
 - **Full-ownership declarative pruning (NixOS / strict package-list sync)**: Maximizes reproducibility, but is dangerous on personal gaming and development machines where software is frequently installed ad hoc.
-- **Additive-only (never uninstall anything)**: Safe, but defeats profile switching and leaves machines cluttered when removing a profile or cleaning up unused software.
+- **Additive-only (never uninstall anything)**: Safe, but defeats feature switching and leaves machines cluttered when removing a feature or cleaning up unused software.
 
 ## Consequences
 
 - Every **Provider** must support inspecting whether a **Resource** already exists *before* applying so pre-existing items are recorded accurately on first observation.
-- Switching a **Machine** off a **Profile** cleanly removes what this tool installed for that profile while preserving anything the user installed independently.
+- Switching a **Machine** off a **Feature** cleanly removes what this tool installed for that feature while preserving anything the user installed independently.

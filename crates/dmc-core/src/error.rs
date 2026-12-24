@@ -25,11 +25,27 @@ pub enum CoreError {
     #[error("missing manifest: {0}")]
     ManifestNotFound(PathBuf),
 
-    #[error("missing profile '{profile}' included by '{from}'")]
-    MissingProfile { profile: String, from: String },
+    #[error("missing feature '{feature}' referenced by '{from}'")]
+    MissingFeature { feature: String, from: String },
 
-    #[error("circular profile include detected: {cycle}")]
-    ProfileCycle { cycle: String },
+    #[error("circular feature include detected: {cycle}")]
+    FeatureCycle { cycle: String },
+
+    #[error("{message} (found legacy path {path})")]
+    LegacyLayout { path: PathBuf, message: String },
+
+    #[error("duplicate feature '{name}': found both {flat_path} and {dir_path}; keep only one")]
+    DuplicateFeature {
+        name: String,
+        flat_path: PathBuf,
+        dir_path: PathBuf,
+    },
+
+    #[error("feature directory '{name}' at {dir} is missing feature.toml")]
+    IncompleteFeatureDir { name: String, dir: PathBuf },
+
+    #[error("incompatible platform for machine '{machine_id}': {detail}")]
+    IncompatiblePlatform { machine_id: String, detail: String },
 
     #[error("manifest validation failed with {0} error(s)")]
     ValidationFailed(usize),

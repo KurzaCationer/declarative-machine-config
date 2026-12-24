@@ -200,7 +200,7 @@ fn validates_m2_manifests_and_collision_rules() {
     let tmp = TempDir::new().unwrap();
     write_file(
         tmp.path(),
-        "profiles/p1/profile.toml",
+        "features/f1.toml",
         r#"
 [toolchains]
 mise = ["node@22"]
@@ -249,7 +249,7 @@ command = "echo reload"
     );
     write_file(
         tmp.path(),
-        "profiles/p2/profile.toml",
+        "features/f2.toml",
         r#"
 [[directories]]
 path = "~/Projects"
@@ -267,7 +267,7 @@ target = "~/Projects/a"
     write_file(
         tmp.path(),
         "machines/m1.toml",
-        "os = \"linux\"\ndistro = \"arch\"\nprofiles = [\"p1\", \"p2\"]\n",
+        "os = \"linux\"\ndistro = \"arch\"\narch = \"x86_64\"\nfeatures = [\"f1\", \"f2\"]\n",
     );
 
     // Collision on git-repo:~/Projects/a without override=true must fail!
@@ -280,10 +280,10 @@ target = "~/Projects/a"
             .any(|i| i.message.contains("git-repo:Projects/a"))
     );
 
-    // Adding override = true in p2 resolves collision; dirs and os.path union cleanly!
+    // Adding override = true in f2 resolves collision; dirs and os.path union cleanly!
     write_file(
         tmp.path(),
-        "profiles/p2/profile.toml",
+        "features/f2.toml",
         r#"
 [[directories]]
 path = "~/Projects"
@@ -332,21 +332,17 @@ fn rejects_plaintext_age_keys_and_invalid_m2_fields() {
     let tmp = TempDir::new().unwrap();
     write_file(
         tmp.path(),
-        "machines/bad.toml",
+        "machines/bad-linux.toml",
         r#"
 os = "linux"
+distro = "arch"
+arch = "x86_64"
 
 [secrets]
 age_identity_file = "AGE-SECRET-KEY-1THISSHOULDNOTBEINMANIFEST"
 age_passphrase_ref = "not-a-pass-uri"
 
 [os_settings]
-[[os_settings.registry]]
-key = "HKCU\\Software\\Test"
-name = "BadDword"
-value_type = "dword"
-value = "not-an-integer"
-
 [[os_settings.env]]
 name = "BAD=NAME"
 value = "x"
@@ -363,6 +359,22 @@ apply = "   "
 name = "bad-hook"
 watch = ["no-colon"]
 command = "echo hi"
+"#,
+    );
+    write_file(
+        tmp.path(),
+        "machines/bad-win.toml",
+        r#"
+os = "windows"
+distro = "windows11"
+arch = "x86_64"
+
+[os_settings]
+[[os_settings.registry]]
+key = "HKCU\\Software\\Test"
+name = "BadDword"
+value_type = "dword"
+value = "not-an-integer"
 "#,
     );
 
@@ -386,6 +398,8 @@ fn hooks_deduplicate_skip_on_no_change_and_use_single_elevation_session() {
         "machines/m1.toml",
         r#"
 os = "linux"
+distro = "arch"
+arch = "x86_64"
 [packages]
 pacman = ["a", "b"]
 
@@ -506,7 +520,11 @@ elevated = true
 fn reversible_os_settings_prune_in_reverse_phase_order() {
     let tmp = TempDir::new().unwrap();
     let state_path = tmp.path().join("state.json");
-    write_file(tmp.path(), "machines/m1.toml", "os = \"linux\"\n");
+    write_file(
+        tmp.path(),
+        "machines/m1.toml",
+        "os = \"linux\"\ndistro = \"arch\"\narch = \"x86_64\"\n",
+    );
 
     let pruned_order = Arc::new(Mutex::new(Vec::new()));
     let mut providers: BTreeMap<String, Box<dyn Provider>> = BTreeMap::new();

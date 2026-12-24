@@ -60,7 +60,7 @@ fn directory_provider_prunes_only_when_empty() {
     let res = DesiredResource::Directory(DesiredDirectory {
         path_normalized: "Projects/Empty".into(),
         mode: None,
-        origins: vec![ResourceOrigin::Profile("base".into())],
+        origins: vec![ResourceOrigin::Feature("base".into())],
     });
     let obs = provider.inspect(&ctx, &res, None).unwrap();
     assert_eq!(obs, InspectState::Absent);
@@ -107,7 +107,7 @@ fn git_repo_provider_guards_dirty_trees_and_never_deletes_on_prune() {
         branch: Some("main".into()),
         update: GitUpdateMode::FfOnly,
         override_existing: false,
-        origin: ResourceOrigin::Profile("dev".into()),
+        origin: ResourceOrigin::Feature("dev".into()),
     });
     let target = home.join("src").join("tool");
     let target_str = target.to_string_lossy().into_owned();
@@ -210,7 +210,7 @@ fn windows_registry_restores_prior_value_and_elevates_hklm_only() {
         value_type: RegistryValueType::String,
         value_json: serde_json::json!("dark"),
         override_existing: false,
-        origin: ResourceOrigin::Profile("win".into()),
+        origin: ResourceOrigin::Feature("win".into()),
     });
     assert!(!provider.requires_elevation(&PlannedActionKind::Update, &res));
 
@@ -255,7 +255,7 @@ fn windows_registry_restores_prior_value_and_elevates_hklm_only() {
         value_type: RegistryValueType::Dword,
         value_json: serde_json::json!(1),
         override_existing: false,
-        origin: ResourceOrigin::Profile("win".into()),
+        origin: ResourceOrigin::Feature("win".into()),
     });
     assert!(provider.requires_elevation(&PlannedActionKind::Create, &hklm));
     let hplan = provider
@@ -310,7 +310,7 @@ fn env_and_path_providers_support_windows_and_unix_reversibly() {
         value: "nvim".into(),
         scope: OsScope::User,
         override_existing: false,
-        origin: ResourceOrigin::Profile("base".into()),
+        origin: ResourceOrigin::Feature("base".into()),
     });
     let eplan = env_p
         .plan(&win_ctx, &env_res, None, &InspectState::Absent)
@@ -332,7 +332,7 @@ fn env_and_path_providers_support_windows_and_unix_reversibly() {
         entry: r"C:\Tools\bin".into(),
         entry_normalized: "c:/tools/bin".into(),
         scope: OsScope::User,
-        origins: vec![ResourceOrigin::Profile("base".into())],
+        origins: vec![ResourceOrigin::Feature("base".into())],
     });
     registry.set(
         r"HKCU\Environment",
@@ -418,7 +418,7 @@ fn systemd_etc_files_and_tasks_are_reversible_and_respect_elevation() {
         enabled: Some(true),
         active: Some(true),
         override_existing: false,
-        origin: ResourceOrigin::Profile("base".into()),
+        origin: ResourceOrigin::Feature("base".into()),
     });
     assert!(sys_p.requires_elevation(&PlannedActionKind::Update, &svc_res));
     runner.stub_exact(
@@ -468,7 +468,7 @@ fn systemd_etc_files_and_tasks_are_reversible_and_respect_elevation() {
         encrypted: false,
         age_identity: None,
         override_existing: false,
-        origin: ResourceOrigin::Profile("base".into()),
+        origin: ResourceOrigin::Feature("base".into()),
     });
     let eobs = etc_p.inspect(&ctx, &etc_res, None).unwrap();
     let eplan = etc_p.plan(&ctx, &etc_res, None, &eobs).unwrap();
@@ -494,7 +494,7 @@ fn systemd_etc_files_and_tasks_are_reversible_and_respect_elevation() {
         elevated: true,
         shell: Some("sh".into()),
         override_existing: false,
-        origin: ResourceOrigin::Profile("base".into()),
+        origin: ResourceOrigin::Feature("base".into()),
     });
     let ro_ctx = make_ctx(&repo, &home, &state, &facts, &vars, &runner, true);
     let ro_obs = task_p.inspect(&ro_ctx, &task_res, None).unwrap();

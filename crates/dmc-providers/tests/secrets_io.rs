@@ -198,7 +198,7 @@ fn dotfile_provider_decrypts_age_template_and_keeps_read_only_noninteractive() {
         age_identity: None,
         override_existing: false,
         executable: None,
-        origin: ResourceOrigin::Profile("base".into()),
+        origin: ResourceOrigin::Feature("base".into()),
     };
     assert!(capture_dotfile(&home, &df).is_err());
 

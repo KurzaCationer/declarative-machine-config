@@ -19,6 +19,7 @@ anyhow = "1.0"
 assert_cmd = "2.0"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
+dialoguer = { version = "0.11", default-features = false }
 diffy = "0.4"
 directories = "6.0"
 hex = "0.4"

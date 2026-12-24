@@ -29,7 +29,7 @@ fn pkg(provider: PackageProviderKind, id: &str, interactive: bool) -> DesiredRes
         provider,
         id: id.into(),
         interactive,
-        origins: vec![ResourceOrigin::Profile("base".into())],
+        origins: vec![ResourceOrigin::Feature("base".into())],
     })
 }
 
@@ -208,7 +208,7 @@ fn scoop_buckets_apps_and_choco_exact_matching_and_elevation() {
     let bucket_res = DesiredResource::ScoopBucket(DesiredScoopBucket {
         name: "extras".into(),
         url: None,
-        origins: vec![ResourceOrigin::Profile("win".into())],
+        origins: vec![ResourceOrigin::Feature("win".into())],
     });
     runner.stub_exact(
         "scoop bucket list",

@@ -20,7 +20,7 @@ fn pkg(provider: PackageProviderKind, id: &str) -> DesiredResource {
         provider,
         id: id.into(),
         interactive: false,
-        origins: vec![ResourceOrigin::Profile("base".into())],
+        origins: vec![ResourceOrigin::Feature("base".into())],
     })
 }
 
@@ -256,12 +256,10 @@ fn tier2_providers_are_registered_and_resolved_from_manifest() {
 
     let tmp = TempDir::new().unwrap();
     std::fs::create_dir_all(tmp.path().join("machines")).unwrap();
+    std::fs::create_dir_all(tmp.path().join("features")).unwrap();
     std::fs::write(
-        tmp.path().join("machines/tier2.toml"),
+        tmp.path().join("features/tier2.toml"),
         r#"
-id = "tier2"
-os = "linux"
-distro = "ubuntu"
 [packages]
 apt = ["ripgrep"]
 dnf = ["fd-find"]
@@ -270,15 +268,55 @@ brew = ["jq"]
 "#,
     )
     .unwrap();
-    let resolved =
-        dmc_core::resolve_machine_from_repo(tmp.path(), "tier2", None, &BTreeMap::new()).unwrap();
-    let ids: Vec<String> = resolved
+    std::fs::write(
+        tmp.path().join("machines/ubuntu.toml"),
+        "id = \"ubuntu\"\nos = \"linux\"\ndistro = \"ubuntu\"\narch = \"x86_64\"\nfeatures = [\"tier2\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("machines/fedora.toml"),
+        "id = \"fedora\"\nos = \"linux\"\ndistro = \"fedora\"\narch = \"x86_64\"\nfeatures = [\"tier2\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("machines/mac.toml"),
+        "id = \"mac\"\nos = \"macos\"\ndistro = \"macos\"\narch = \"aarch64\"\nfeatures = [\"tier2\"]\n",
+    )
+    .unwrap();
+
+    let ubuntu =
+        dmc_core::resolve_machine_from_repo(tmp.path(), "ubuntu", None, &BTreeMap::new()).unwrap();
+    let ubuntu_ids: Vec<String> = ubuntu
         .resources
         .iter()
         .map(|r| r.resource_id().to_string())
         .collect();
-    assert!(ids.contains(&"apt:ripgrep".to_string()));
-    assert!(ids.contains(&"dnf:fd-find".to_string()));
-    assert!(ids.contains(&"flatpak:org.mozilla.firefox".to_string()));
-    assert!(ids.contains(&"brew:jq".to_string()));
+    assert!(ubuntu_ids.contains(&"apt:ripgrep".to_string()));
+    assert!(ubuntu_ids.contains(&"flatpak:org.mozilla.firefox".to_string()));
+    assert!(!ubuntu_ids.contains(&"dnf:fd-find".to_string()));
+    assert!(!ubuntu_ids.contains(&"brew:jq".to_string()));
+
+    let fedora =
+        dmc_core::resolve_machine_from_repo(tmp.path(), "fedora", None, &BTreeMap::new()).unwrap();
+    let fedora_ids: Vec<String> = fedora
+        .resources
+        .iter()
+        .map(|r| r.resource_id().to_string())
+        .collect();
+    assert!(fedora_ids.contains(&"dnf:fd-find".to_string()));
+    assert!(fedora_ids.contains(&"flatpak:org.mozilla.firefox".to_string()));
+    assert!(!fedora_ids.contains(&"apt:ripgrep".to_string()));
+    assert!(!fedora_ids.contains(&"brew:jq".to_string()));
+
+    let mac =
+        dmc_core::resolve_machine_from_repo(tmp.path(), "mac", None, &BTreeMap::new()).unwrap();
+    let mac_ids: Vec<String> = mac
+        .resources
+        .iter()
+        .map(|r| r.resource_id().to_string())
+        .collect();
+    assert!(mac_ids.contains(&"brew:jq".to_string()));
+    assert!(!mac_ids.contains(&"apt:ripgrep".to_string()));
+    assert!(!mac_ids.contains(&"dnf:fd-find".to_string()));
+    assert!(!mac_ids.contains(&"flatpak:org.mozilla.firefox".to_string()));
 }

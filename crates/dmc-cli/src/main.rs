@@ -1,6 +1,8 @@
 mod auth;
 mod capture_cmd;
+mod feature_cmd;
 mod git_ops;
+mod init_cmd;
 mod monitor;
 mod paths;
 mod self_update;
@@ -19,7 +21,7 @@ use dmc_core::engine::{SyncOptions, SyncPlan, build_plan, execute_plan};
 use dmc_core::model::{DesiredResource, MachineFacts, ResourceId, normalize_target_path};
 use dmc_core::provider::{PlannedActionKind, ProviderContext};
 use dmc_core::resolver::{
-    load_local_overrides, load_local_vars, load_repo_manifests, resolve_machine_from_repo,
+    load_local_overrides, load_local_vars, load_machine_manifest, resolve_machine_from_repo,
 };
 use dmc_core::secrets::{PlaceholderSecretResolver, SecretResolver};
 use dmc_core::state::LocalState;
@@ -58,13 +60,30 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Initialize local State Repository checkout and select/scaffold a Machine manifest.
+    /// Initialize local State Repository checkout and select or create a compatible Machine.
     Init {
         /// Optional git URL of the State Repository.
         repo_url: Option<String>,
-        /// Auto-accept prompts and use suggested Machine ID if omitted.
+        /// Optional description when creating a new Machine.
+        #[arg(long)]
+        description: Option<String>,
+        /// Selectable Feature(s) to enable when creating a new Machine (repeatable).
+        #[arg(long = "feature")]
+        features: Vec<String>,
+        /// Skip pulling remote commits if the local State Repository already exists.
+        #[arg(long, alias = "offline")]
+        no_pull: bool,
+        /// Auto-accept prompts and use suggested defaults if omitted.
         #[arg(long)]
         yes: bool,
+    },
+    /// Inspect or toggle Features enabled on this Machine.
+    Feature {
+        /// Skip pulling remote commits before modifying the Machine manifest.
+        #[arg(long, alias = "offline", global = true)]
+        no_pull: bool,
+        #[command(subcommand)]
+        action: Option<feature_cmd::FeatureCommands>,
     },
     /// Converge this Machine with its State Repository.
     Sync {
@@ -77,13 +96,13 @@ enum Commands {
         /// Skip pulling remote commits before planning.
         #[arg(long, alias = "offline")]
         no_pull: bool,
-        /// Restrict sync to a single provider or profile name.
+        /// Restrict sync to a single provider or feature name.
         #[arg(long)]
         only: Option<String>,
     },
     /// Show full planned actions and unified file diffs without applying.
     Diff {
-        /// Restrict diff to a single provider or profile name.
+        /// Restrict diff to a single provider or feature name.
         #[arg(long)]
         only: Option<String>,
     },
@@ -96,16 +115,16 @@ enum Commands {
     Capture {
         /// File path or `<provider>:<package>` identifier.
         target: String,
-        /// Target Profile name to write into (defaults to active Machine manifest for new items).
+        /// Target Feature name to write into (defaults to active Machine manifest for new items).
         #[arg(long)]
-        profile: Option<String>,
+        feature: Option<String>,
     },
     /// Open the backing source file or `.tmpl` in `$EDITOR` and offer to apply.
     Edit {
         /// Managed dotfile target path (e.g. `~/.gitconfig`).
         path: String,
     },
-    /// Run offline validation across all Machine and Profile manifests.
+    /// Run offline validation across all Machine and Feature manifests.
     Validate {
         /// Treat warnings (such as dangling excludes) as errors.
         #[arg(long)]
@@ -242,6 +261,7 @@ fn main() {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
+    let explicit_machine = cli.machine.clone();
     let (home_dir, state_dir, repo_dir, configured_machine) =
         resolve_paths(cli.repo_dir, cli.state_dir, cli.machine)?;
     let runner = SystemCommandRunner::default();
@@ -324,9 +344,9 @@ fn run() -> Result<()> {
                     eprintln!("[{sev}] {}: {}", issue.code, issue.message);
                 }
                 println!(
-                    "checked {} machine(s), {} profile(s): {} error(s), {} warning(s)",
+                    "checked {} machine(s), {} feature(s): {} error(s), {} warning(s)",
                     report.machines_checked,
-                    report.profiles_checked,
+                    report.features_checked,
                     report.error_count(),
                     report.warning_count()
                 );
@@ -336,15 +356,49 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
-        Commands::Init { repo_url, yes } => cmd_init(
+        Commands::Init {
+            repo_url,
+            description,
+            features,
+            no_pull,
+            yes,
+        } => init_cmd::cmd_init(
             &runner,
             &repo_dir,
             &state_dir,
-            repo_url.as_deref(),
-            configured_machine.as_deref(),
-            yes,
-            interactive,
+            &init_cmd::InitOptions {
+                repo_url: repo_url.as_deref(),
+                cli_machine: explicit_machine.as_deref(),
+                configured_machine: configured_machine.as_deref(),
+                description: description.as_deref(),
+                features: &features,
+                no_pull,
+                yes,
+                interactive,
+            },
         ),
+        Commands::Feature { no_pull, action } => {
+            let machine_id = require_machine_id(configured_machine)?;
+            let is_read_only = matches!(action, Some(feature_cmd::FeatureCommands::List));
+            feature_cmd::cmd_feature(
+                &runner,
+                &repo_dir,
+                &machine_id,
+                action,
+                no_pull,
+                interactive,
+            )?;
+            if !is_read_only {
+                monitor::refresh_status_best_effort(
+                    &runner,
+                    &repo_dir,
+                    &home_dir,
+                    &state_dir,
+                    Some(&machine_id),
+                );
+            }
+            Ok(())
+        }
         Commands::Sync {
             dry_run,
             yes,
@@ -396,11 +450,11 @@ fn run() -> Result<()> {
             configured_machine.as_deref(),
             format,
         ),
-        Commands::Capture { target, profile } => {
+        Commands::Capture { target, feature } => {
             let machine_id = require_machine_id(configured_machine)?;
             let local_vars = load_local_vars(&state_dir.join("local.toml"))?;
             let resolved = resolve_machine_from_repo(&repo_dir, &machine_id, None, &local_vars)?;
-            let msg = capture_cmd::run_capture(&resolved, &home_dir, &target, profile.as_deref())?;
+            let msg = capture_cmd::run_capture(&resolved, &home_dir, &target, feature.as_deref())?;
             println!("{msg}");
             monitor::refresh_status_best_effort(
                 &runner,
@@ -540,7 +594,11 @@ fn require_machine_id(machine_id: Option<String>) -> Result<String> {
     )
 }
 
-fn ensure_git_installed(runner: &dyn CommandRunner, yes: bool, interactive: bool) -> Result<()> {
+pub(crate) fn ensure_git_installed(
+    runner: &dyn CommandRunner,
+    yes: bool,
+    interactive: bool,
+) -> Result<()> {
     if runner.which("git").is_some() {
         return Ok(());
     }
@@ -572,139 +630,20 @@ fn ensure_git_installed(runner: &dyn CommandRunner, yes: bool, interactive: bool
     bail!("git is not installed on PATH; install git and re-run `dmc init`");
 }
 
-fn cmd_init(
-    runner: &dyn CommandRunner,
-    repo_dir: &Path,
-    state_dir: &Path,
-    repo_url: Option<&str>,
-    machine_override: Option<&str>,
-    yes: bool,
-    interactive: bool,
-) -> Result<()> {
-    if let Some(url) = repo_url {
-        ensure_git_installed(runner, yes, interactive)?;
-        if !repo_dir.join(".git").exists() {
-            if let Some(parent) = repo_dir.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let clone_out = runner.run(&CommandSpec::new(
-                "git",
-                ["clone", url, &repo_dir.to_string_lossy()],
-            ))?;
-            if !clone_out.success() {
-                if interactive && url.starts_with("https://github.com/") {
-                    if let Some(creds) = auth::prompt_clone_auth_fallback(url)? {
-                        let authed_url = url.replacen("https://", &format!("https://{creds}@"), 1);
-                        let retry = runner.run(&CommandSpec::new(
-                            "git",
-                            ["clone", &authed_url, &repo_dir.to_string_lossy()],
-                        ))?;
-                        if !retry.success() {
-                            bail!("authenticated clone failed (check token/access)");
-                        }
-                        // Reset remote URL so plaintext PAT is never saved inside `.git/config`.
-                        let _ = runner.run(&CommandSpec::new(
-                            "git",
-                            [
-                                "-C",
-                                &repo_dir.to_string_lossy(),
-                                "remote",
-                                "set-url",
-                                "origin",
-                                url,
-                            ],
-                        ));
-                    } else {
-                        bail!("clone cancelled");
-                    }
-                } else {
-                    bail!("git clone failed: {}", clone_out.stderr.trim());
-                }
-            }
-        }
-    } else if !repo_dir.exists() {
-        std::fs::create_dir_all(repo_dir.join("machines"))?;
-        std::fs::create_dir_all(repo_dir.join("profiles").join("base").join("files"))?;
-        std::fs::create_dir_all(repo_dir.join("files"))?;
-        std::fs::write(
-            repo_dir.join("profiles").join("base").join("profile.toml"),
-            "description = \"Shared base profile\"\n\n[vars]\n\n[packages]\n",
-        )?;
-        if runner.which("git").is_some() {
-            let _ = runner.run(&CommandSpec::new(
-                "git",
-                ["init", &repo_dir.to_string_lossy()],
-            ));
-        }
-    }
-
-    let manifests = load_repo_manifests(repo_dir).unwrap_or(dmc_core::resolver::RepoManifests {
-        repo_dir: repo_dir.to_path_buf(),
-        machines: Default::default(),
-        profiles: Default::default(),
-    });
-    let facts = MachineFacts::detect("hint", Vec::new());
-    let hint_id = format!(
-        "{}-{}",
-        facts.hostname.to_ascii_lowercase().replace(' ', "-"),
-        facts.os
-    );
-
-    let machine_id = if let Some(m) = machine_override {
-        m.to_string()
-    } else if yes || !interactive {
-        if manifests.machines.len() == 1 {
-            manifests.machines.keys().next().unwrap().clone()
-        } else {
-            hint_id.clone()
-        }
-    } else {
-        if !manifests.machines.is_empty() {
-            eprintln!("Existing machines in State Repository:");
-            for k in manifests.machines.keys() {
-                eprintln!("  - {k}");
-            }
-        }
-        eprint!("Select or create Machine ID [hint: {hint_id}]: ");
-        io::stderr().flush()?;
-        let mut line = String::new();
-        io::stdin().read_line(&mut line)?;
-        let chosen = line.trim();
-        if chosen.is_empty() {
-            hint_id.clone()
-        } else {
-            chosen.to_string()
-        }
-    };
-
-    let machine_file = repo_dir.join("machines").join(format!("{machine_id}.toml"));
-    if !machine_file.exists() {
-        std::fs::create_dir_all(machine_file.parent().unwrap())?;
-        let default_profiles = if manifests.profiles.contains_key("base") {
-            "[\"base\"]"
-        } else {
-            "[]"
-        };
-        let content = format!(
-            "id = \"{machine_id}\"\nos = \"{}\"\ndistro = \"{}\"\narch = \"{}\"\nprofiles = {default_profiles}\nexclude = []\n\n[vars]\n\n[packages]\n",
-            facts.os, facts.distro, facts.arch
+fn ensure_host_compatible_with_machine(repo_dir: &Path, machine_id: &str) -> Result<()> {
+    let machine_path = repo_dir.join("machines").join(format!("{machine_id}.toml"));
+    let machine = load_machine_manifest(&machine_path)
+        .with_context(|| format!("failed to load {}", machine_path.display()))?;
+    let live_facts = MachineFacts::detect(machine_id, Vec::new());
+    if !live_facts.is_compatible_with_machine(&machine.os, &machine.distro, &machine.distro_like) {
+        bail!(
+            "machine '{machine_id}' targets {}/{}, which is incompatible with this host ({}/{}); run `dmc init` to select or create a compatible machine",
+            machine.os,
+            machine.distro,
+            live_facts.os,
+            live_facts.distro
         );
-        std::fs::write(&machine_file, content)?;
-        println!("scaffolded {}", machine_file.display());
     }
-
-    let existing_cfg = LocalConfig::load(state_dir).unwrap_or_default();
-    LocalConfig {
-        machine_id: Some(machine_id.clone()),
-        repo_dir: Some(repo_dir.to_path_buf()),
-        check_interval_minutes: existing_cfg.check_interval_minutes,
-    }
-    .save(state_dir)?;
-
-    println!(
-        "initialized dmc for machine '{machine_id}' using repo {}",
-        repo_dir.display()
-    );
     Ok(())
 }
 
@@ -724,6 +663,7 @@ fn cmd_sync(
     let local_overrides = load_local_overrides(&state_dir.join("local.toml"))?;
     let mut resolved =
         resolve_machine_from_repo(repo_dir, machine_id, None, &local_overrides.vars)?;
+    ensure_host_compatible_with_machine(repo_dir, machine_id)?;
     resolved.secrets_config.merge_from(&local_overrides.secrets);
     let mut local_state = LocalState::load(&state_path)?;
     let providers = default_provider_registry(None, None);

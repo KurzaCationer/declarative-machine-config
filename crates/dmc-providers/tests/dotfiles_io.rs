@@ -85,7 +85,7 @@ fn renders_template_saves_backup_on_overwrite_and_prunes() {
         age_identity: None,
         override_existing: false,
         executable: None,
-        origin: ResourceOrigin::Profile("base".into()),
+        origin: ResourceOrigin::Feature("base".into()),
     };
     let resource = DesiredResource::Dotfile(df.clone());
     let mut vars = BTreeMap::new();
@@ -158,7 +158,7 @@ fn three_way_merge_and_capture_refuses_template() {
         age_identity: None,
         override_existing: false,
         executable: None,
-        origin: ResourceOrigin::Profile("base".into()),
+        origin: ResourceOrigin::Feature("base".into()),
     };
     assert!(capture_dotfile(&home, &tmpl_df).is_err());
 
@@ -175,7 +175,7 @@ fn three_way_merge_and_capture_refuses_template() {
         age_identity: None,
         override_existing: false,
         executable: None,
-        origin: ResourceOrigin::Profile("base".into()),
+        origin: ResourceOrigin::Feature("base".into()),
     };
     let resource = DesiredResource::Dotfile(df.clone());
     let vars = BTreeMap::new();
@@ -246,7 +246,7 @@ fn read_only_check_tracks_secret_template_by_source_hash_without_exposing_secret
         age_identity: None,
         override_existing: false,
         executable: None,
-        origin: ResourceOrigin::Profile("base".into()),
+        origin: ResourceOrigin::Feature("base".into()),
     };
     let resource = DesiredResource::Dotfile(df);
     let vars = BTreeMap::new();

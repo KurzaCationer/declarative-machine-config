@@ -33,7 +33,7 @@ id = "win-smoke"
 os = "windows"
 distro = "windows11"
 arch = "x86_64"
-profiles = ["base"]
+features = ["base"]
 [[directories]]
 path = "$($newDir.Replace('\', '/'))"
 [[git_repos]]
@@ -69,7 +69,7 @@ command = "echo fired>>\"$($hookLog.Replace('\', '\\'))\""
     if ($LASTEXITCODE -ne 0) { throw "Expected user env var to exist" }
 
     # Prune removes tool-created dir, HKCU value, user env, and preserves git checkout!
-    Set-Content -Path $manifestPath -Value "id = `"win-smoke`"`nos = `"windows`"`nprofiles = [`"base`"]`n"
+    Set-Content -Path $manifestPath -Value "id = `"win-smoke`"`nos = `"windows`"`ndistro = `"windows11`"`narch = `"x86_64`"`nfeatures = [`"base`"]`n"
     & $dmc --repo-dir (Join-Path $tmp 'repo') --state-dir (Join-Path $tmp 'state') --machine win-smoke sync --no-pull --yes
     if (Test-Path $newDir) { throw "Expected empty orphan directory to be pruned" }
     if (-not (Test-Path (Join-Path $checkout '.git'))) { throw "Expected git checkout to be preserved" }

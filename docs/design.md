@@ -25,20 +25,23 @@ This document records the agreed implementation design, safety invariants, testi
 
 ## 3. State Repository Layout, Composition & Validation
 
-- **Manifests & templating**: TOML manifests (`machines/<id>.toml`, `profiles/<name>/profile.toml`) backed by a generated JSON Schema for editor validation/autocomplete, and MiniJinja (Jinja2 syntax) for dotfile templates (see [ADR 0003](./adr/0003-toml-minijinja-colocated-profiles.md)).
-- **File placement**: Dotfiles live colocated inside each **Profile** (`profiles/<name>/files/...`) alongside an optional shared root `files/`.
-- **Composition**:
-  - **Machines** are declaratively defined in the **State Repository** (dual-booting Arch and Windows 11 on one PC = two distinct **Machines**).
-  - **Machines** activate one or more composable **Profiles** (which may include child **Profiles** and declare OS/platform conditionals).
-  - **Machines** support an `exclude` list to opt out of specific **Resources** pulled in by an active **Profile**.
+- **Manifests & templating**: TOML manifests (`machines/<id>.toml`, flat-first `features/<name>.toml`, or `features/<name>/feature.toml` when a **Feature** owns colocated dotfiles) backed by a generated JSON Schema for editor validation/autocomplete, and MiniJinja (Jinja2 syntax) for dotfile templates (see [ADR 0007](./adr/0007-flat-first-features-with-internal-platform-scoping.md)).
+- **File placement**: Flat **Features** (`features/<name>.toml`) resolve dotfile sources from the shared root `files/` directory; directory **Features** (`features/<name>/feature.toml`) resolve from `features/<name>/files/...` first with fallback to root `files/`. Capturing an untracked dotfile into a flat **Feature** (`dmc capture <path> --feature <name>`) automatically migrates it to `features/<name>/feature.toml` + `features/<name>/files/...`.
+- **Composition & internal platform scoping**:
+  - **Machines** are declaratively defined in `machines/<id>.toml` (dual-booting Arch and Windows 11 on one PC = two distinct **Machines**) with required auto-filled platform facts (`os`, `distro`, `arch`, and `distro_like` when non-empty) and an independent `features = [...]` toggle list.
+  - **Features** are composable cross-platform capabilities (e.g., `base`, `development`, `gaming`) supporting `include = [...]` (acyclic DAG) and optional top-level `[when]` for truly OS-exclusive capabilities.
+  - Mandatory always-on **Features** set `always = true` (no hardcoded magic names; fresh repos scaffold `features/base.toml` with `always = true`), are auto-included and locked in `dmc init`, cannot be disabled via `dmc feature disable`, and must be listed explicitly in every compatible **Machine** manifest.
+  - Platform differences live *inside* each **Feature** through two mechanisms: (1) automatic OS/distro filtering on inherently platform-bound **Providers** (`pacman`/`aur` → Arch-family, `apt` → Debian-family, `dnf` → Fedora/RHEL-family, `flatpak`/`systemd`/`etc_files` → Linux, `winget`/`scoop`/`scoop_buckets`/`choco`/`registry` → Windows, `brew` → macOS), and (2) self-identifying `[os.<name>]`, `[distro.<name>]`, and `[arch.<name>]` sections resolved in specificity order (`top-level → os → distro_like → distro → arch`).
+  - **Machines** support an `exclude` list to opt out of specific **Resources** pulled in by any active **Feature** (including `always = true` **Features**).
   - Packages are declared explicitly per **Provider** in v1 (a user-defined Package Catalog is deferred to Tier-2 / post-v1).
-- **Variable layering**: Built-in **Machine** facts (`os`, `distro`, `arch`, `hostname`, `username`, `machine_id`, `profiles`) → **Profile** defaults → **Machine** overrides → optional untracked local-only overrides.
+- **Variable layering**: Built-in **Machine** facts (`os`, `distro`, `distro_like`, `arch`, `hostname`, `username`, `machine_id`, `features`) → **Feature** defaults (top-level → `os` → `distro_like` → `distro` → `arch`) → **Machine** overrides → optional untracked local-only overrides.
 - **Offline validator (`dmc validate [--strict]`)**:
-  1. TOML syntax & JSON Schema validation across all **Machine** and **Profile** manifests.
-  2. Acyclic **Profile** include graph verification (no missing references or circular includes).
-  3. Per-**Machine** collision & override checks: duplicate unique **Resources** (same file path, registry value, env var, git checkout path) fail if **0** definitions or **2 or more** definitions set `override = true`; allowed only with a single explicit `override = true` or a **Machine**-level definition (which always beats **Profiles**). Packages and directories union/deduplicate cleanly.
-  4. Source file existence checks and MiniJinja parse + dry-render verification per **Machine** using dummy placeholders for `secret(...)` calls (catching broken templates in CI without exposing Proton Pass secrets).
-  5. Dangling `exclude` entries emit warnings (errors under `--strict`).
+  1. TOML syntax & layout validation across all **Machine** and **Feature** manifests (rejects duplicate flat+directory **Features**, incomplete feature directories, missing required **Machine** platform fields, and legacy `profiles/` directories).
+  2. Acyclic **Feature** include graph verification (no missing references or circular includes).
+  3. Impossibility checks: fails if a **Machine** is missing a compatible `always = true` **Feature**, lists an OS-incompatible **Feature**, or declares a wrong-OS **Provider** directly in `machines/<id>.toml` or inside an impossible `[os.*]`/`[distro.*]` block.
+  4. Per-**Machine** collision & override checks: duplicate unique **Resources** across **Features** (same file path, registry value, env var, git checkout path) fail if **0** definitions or **2 or more** definitions set `override = true`; allowed only with a single explicit `override = true`, a more specific scope within the same **Feature**, or a **Machine**-level definition (which always beats **Features**). Packages and directories union/deduplicate cleanly.
+  5. Source file existence checks and MiniJinja parse + dry-render verification per **Machine** using dummy placeholders for `secret(...)` calls (catching broken templates in CI without exposing Proton Pass secrets).
+  6. Dangling `exclude` entries emit warnings (errors under `--strict`).
 
 ---
 
@@ -99,11 +102,12 @@ Every **Sync** executes in seven deterministic phases:
 
 | Command | Purpose |
 | --- | --- |
-| `dmc init [repo-url] [--repo-dir <path>]` | Interactive setup, GitHub Device Flow auth (PAT/SSH fallbacks), auto-install `git` on Windows if missing, pick/scaffold a declarative **Machine** ID (hostname+OS as hint only) |
-| `dmc sync [--dry-run] [--yes] [--no-pull\|--offline] [--only <provider\|profile>]` | Fast-forward pull when `~/.dmc/repo` is clean (or apply dirty local working tree with notice), plan, confirm, and converge |
-| `dmc diff` | Show full planned actions and unified file diffs without applying |
+| `dmc init [repo-url] [--repo-dir <path>] [--machine <id>] [--description <text>] [--feature <name>] [--yes]` | Interactive setup (pulls `--ff-only` when existing repo is clean), GitHub Device Flow auth (PAT/SSH fallbacks), auto-install `git` on Windows if missing, pick a compatible existing **Machine** or create a new one with auto-filled OS facts + ID, optional description, and selectable **Features** |
+| `dmc feature [list\|enable <name>\|disable <name>]` | Inspect or toggle per-**Machine** **Features** interactively or via subcommands (edits `machines/<id>.toml` in place, pulls `--ff-only` when clean on mutating commands, never auto-commits) |
+| `dmc sync [--dry-run] [--yes] [--no-pull\|--offline] [--only <provider\|feature>]` | Fast-forward pull when `~/.dmc/repo` is clean (or apply dirty local working tree with notice), verify host OS/distro compatibility, plan, confirm, and converge |
+| `dmc diff [--only <provider\|feature>]` | Show full planned actions and unified file diffs without applying |
 | `dmc status [--format human\|json\|waybar\|prompt]` | Read-only **Drift** & **Sync Status** output |
-| `dmc capture <path\|package> [--profile <name>]` | Pull local edits or untracked files/packages into the **State Repository** |
+| `dmc capture <path\|package> [--feature <name>]` | Pull local edits or untracked files/packages into the **State Repository** (auto-migrating a flat **Feature** to a directory when capturing an untracked dotfile) |
 | `dmc edit <path>` | Open backing source file or `.tmpl` in `$EDITOR` and offer to apply |
 | `dmc validate [--strict]` | Offline full-repo validation (local, pre-commit, and CI) |
 | `dmc upgrade` | Explicit native package upgrades across configured **Providers** |
@@ -133,7 +137,7 @@ To allow Milestones 2 and 3 to expand additively without rewriting code or disca
 
 ### Four-Layer Test Pyramid
 
-- **Layer 1 — Pure engine & invariant tests (Fake Providers)**: Verify **Profile** graph resolution, single-override collision rules, `exclude` lists, variable layering, `installed` vs. `pre-existing` pruning, and mid-sync crash recovery. OS-agnostic and permanent across all milestones.
+- **Layer 1 — Pure engine & invariant tests (Fake Providers)**: Verify **Feature** graph resolution, platform scoping, single-override collision rules, `exclude` lists, variable layering, `installed` vs. `pre-existing` pruning, and mid-sync crash recovery. OS-agnostic and permanent across all milestones.
 - **Layer 2 — Cross-platform Provider unit tests (`CommandRunner` seam)**: Verify exact CLI invocations and output parsing for `pacman`, `paru`/`yay`, `winget`, `scoop`, `choco`, `pass-cli`, `systemctl`, and `git` on any host OS.
 - **Layer 3 — Real temp-directory I/O & black-box CLI contract tests (`TempDir` + `assert_cmd`)**: Test dotfiles rendering/symlinks/3-way merge/capture, directories, git clones, `age` encryption, and atomic **Local State** writes against real temporary filesystems, asserting on exit codes, structured JSON, and resulting files rather than fragile ANSI/human prose.
 - **Layer 4 — Real OS smoke tests (GitHub Actions matrix)**: `archlinux` container + `windows-latest` runner execute real end-to-end smoke checks (`pacman`, `winget`/`scoop`, dotfiles, idempotent `install.sh`/`install.ps1`). Each milestone appends new provider smoke cases to the same matrix.
@@ -144,7 +148,7 @@ To allow Milestones 2 and 3 to expand additively without rewriting code or disca
 
 ### Milestone 1 — Core Engine & MVP
 - Cargo workspace and stable core traits (`Provider`, `SecretResolver`, `CommandRunner`, `SyncStatus`).
-- TOML manifest parser, **Profile** graph resolver, variable layering, JSON Schema generator, and offline `dmc validate [--strict]`.
+- TOML manifest parser, **Feature** graph resolver, variable layering, JSON Schema generator, and offline `dmc validate [--strict]`.
 - Sibling repository `declarative-machine-config-validate-action` (downloads versioned `dmc` and runs `dmc validate`).
 - Atomic incremental JSON **Local State** with per-resource **Provenance**.
 - Native dotfiles engine (MiniJinja templates, copy + opt-in symlink, backups, interactive diff/overwrite/capture/merge, `dmc capture`, `dmc edit`).
